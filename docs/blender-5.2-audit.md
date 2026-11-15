@@ -52,6 +52,10 @@ The extension already targets current Blender well:
 | 11 | Sidebar sections were static boxes. | — | The CORE, Complete Level, and Cached Entity sections are collapsible `layout.panel()` sections. Scan issues remain visible when the entity list is empty. |
 | 12 | **Settings** opened Preferences without locating the extension. | — | Uses `preferences.addon_show(module=...)`, which filters to this extension and expands its settings. |
 | 13 | The manifest lacked `website`, `tags`, and a `[build]` section. | Still passes `blender_ext validate`. | Added these, so `blender --command extension build` also works natively. |
+| 14 | Mesh topology still used `from_pydata`, and corner color/UV gathering built large Python lists. | Synthetic 50k-triangle mesh with normals, colors, and packed UVs: **160.9 ms → 68.6 ms** (2.35×) on Blender 5.2.2. | Allocate vertices/loops/polygons in bulk and use contiguous NumPy arrays with `foreach_set`; retain the Python fallback and flat shading when normals are absent. |
+| 15 | Complete-level imports rebuilt the full Blender object hierarchy for every repeated entity prop. | A synthetic cross-section test verifies that two placements retain independent transforms and source metadata while sharing one collection template and one mesh object. | Cache unlinked entity template collections across all imported CORE sections and use collection instances for placements. |
+| 16 | Per-instance material keys forced identical static-placement overrides to copy complete node graphs, and each CORE discarded its material cache. | A synthetic cross-builder test verifies that equivalent static preview output shares one override material while different variable bytes remain distinct. | Share base-material, image, and override caches across a complete-level import; key overrides by resolved preview output rather than placement index. |
+| 17 | Repeated `StaticMeshInstance` placements still created duplicate Blender mesh objects after mesh data and materials were shared. | A synthetic cross-section test verifies that the first occurrence remains direct, the second promotes both placements to one collection template, transforms and source metadata remain independent, and only one mesh object remains. | Cache exact visual hierarchy signatures across CORE sections and promote only repeated compatible variants, avoiding collection overhead for singletons. |
 | — | No Blender-side tests ran without game data. | — | Added `tests/test_blender_builders.py`, which uses synthetic data and is skipped without `bpy`. |
 
 ## Recommendations not implemented
@@ -103,29 +107,20 @@ retail data first.
 8. **LOD and switch visibility.** Add a sidebar control, or child collections
    per LOD and switch key, so users can show LOD *n* across a level instead of
    unhiding objects one by one.
-9. **Further mesh speedups.** Most of the remaining 399 ms is `from_pydata`
-   and building Python tuples. Use `vertices`/`loops`/`polygons.foreach_set`
-   with NumPy arrays (NumPy ships with Blender). `shade_flat=False` would avoid
-   allocating a `sharp_face` attribute. Custom normals were verified to look
-   the same either way.
-10. **Instance repeated props.** Mesh data is already shared. Repeated entity
-    props could become collection instances, which would greatly reduce object
-    count and viewport cost on full maps.
-
 ### Low
 
-11. Remove `bl_info` from `__init__.py`. Extensions ignore it, and it
+9. Remove `bl_info` from `__init__.py`. Extensions ignore it, and it
     duplicates the version, so the two can drift.
-12. Add CI that installs `bpy==5.2.*` from PyPI, runs
+10. Add CI that installs `bpy==5.2.*` from PyPI, runs
     `tests/test_blender_builders.py`, and runs `blender_ext validate` on the
     built ZIP.
-13. Convert cubemaps to an equirectangular world texture. The README lists
+11. Convert cubemaps to an equirectangular world texture. The README lists
     this as not yet mapped.
-14. Add an optional "build asset library" step that marks imported entities
+12. Add an optional "build asset library" step that marks imported entities
     with `asset_mark()` and `asset_generate_preview()`. The scanned catalog
     would then be browsable and draggable from Blender's Asset Browser.
-15. Write the full warning list to a Text datablock such as
-    `KZ2 Import Report`. Operator reports currently stop after 10 warnings.
+14. Write the full warning list to a Text datablock such as
+     `KZ2 Import Report`. Operator reports currently stop after 10 warnings.
 
 ## Reproducing the verification
 

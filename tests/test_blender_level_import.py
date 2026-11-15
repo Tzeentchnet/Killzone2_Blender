@@ -84,6 +84,75 @@ class BlenderLevelImportTests(unittest.TestCase):
         )
         self.assertIn("07 Tunnel", collection.children)
 
+    def test_imports_entire_campaign_placement_hierarchy(self) -> None:
+        from io_scene_killzone2.import_scene import (
+            ImportOptions,
+            import_psarc_level,
+        )
+
+        archive_path = self.archive_path
+        level = self.levels["campaign:corinth_river"]
+
+        result = import_psarc_level(
+            bpy.context,
+            archive_path,
+            level,
+            None,
+            ImportOptions(
+                source_psarc=archive_path,
+                resource_index_path=os.environ["KZ2_RESOURCE_INDEX"],
+                import_static_meshes=False,
+                import_skinned_meshes=False,
+                import_skeletons=False,
+                import_animations=False,
+                import_materials=False,
+                import_level_entities=False,
+            ),
+        )
+
+        self.assertEqual(0, result.meshes)
+        self.assertEqual(3379, result.level_instances)
+        self.assertEqual(0, result.entity_instances)
+        collection = next(
+            value
+            for value in bpy.data.collections
+            if value.get("kz2_level_key") == level.key
+        )
+        children = {value.name: value for value in collection.children}
+        self.assertEqual(
+            {
+                "01 Beach",
+                "02 Facility",
+                "04 Overlook",
+                "05 Yard",
+                "06 Dam",
+                "07 Tunnel",
+                "The New Sun",
+                "The New Sun Mirror",
+                "The New Sun Outro",
+                "Shared",
+            },
+            set(children),
+        )
+        for section_name in (
+            "01 Beach",
+            "02 Facility",
+            "04 Overlook",
+            "05 Yard",
+            "06 Dam",
+            "07 Tunnel",
+            "The New Sun",
+            "The New Sun Mirror",
+            "Shared",
+        ):
+            with self.subTest(section=section_name):
+                self.assertGreater(len(children[section_name].objects), 0)
+        self.assertEqual(0, len(children["The New Sun Outro"].objects))
+        self.assertIn(
+            "The New Sun Outro",
+            children["Shared"]["kz2_level_sections"],
+        )
+
     @unittest.skipUnless(
         os.environ.get("KZ2_EXHAUSTIVE_E2E") == "1",
         "requires KZ2_EXHAUSTIVE_E2E=1",

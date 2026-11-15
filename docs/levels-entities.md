@@ -138,7 +138,18 @@ The serializer contains:
 
 The model reference can resolve locally or through the source PSARC. Repeated
 placements may share Blender mesh datablocks while keeping object-linked
-material overrides.
+material overrides. Overrides with the same base effect, resolved textures,
+sampler state, and variable bytes share one Blender material even when they
+come from different CORE sections. Distinct lightmaps or `LMUVShift` values
+remain separate.
+
+The first occurrence of a static placement hierarchy remains a normal set of
+mesh children. When a second placement resolves to the same mesh datablocks,
+wrapper transforms, LOD/switch visibility, fake-shadow state, and override
+materials, the importer moves the first hierarchy into an unlinked template
+collection and converts both placement empties to collection instances.
+Later compatible placements reuse that collection across CORE sections.
+Singletons and visually distinct override variants remain directly editable.
 
 When level placements are enabled but static meshes are disabled, the
 importer still creates each placement empty with its source metadata, parent,
@@ -167,6 +178,13 @@ importer does not choose an arbitrary same-name object.
 
 The scope and shared-lump preference are **resolution policy**, not serialized
 priority metadata.
+
+During level imports, each resolved entity resource is built once in an
+unlinked template collection. Every `EntityPlaceHolder` remains a separate
+metadata-bearing placement empty, but displays that shared hierarchy through
+a Blender collection instance. The template cache spans all imported CORE
+sections, including shared base lumps. Standalone cached-entity imports remain
+fully editable object hierarchies rather than collection instances.
 
 `LinkedObjects` are direct scene-object references. Retail samples commonly
 point to `OmniLight` and `SpotLight` records. They are retained as placement

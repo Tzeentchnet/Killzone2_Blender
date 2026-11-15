@@ -11,7 +11,16 @@ from pathlib import Path
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
-from .import_materials import KZ2_VERTEX_COLOR_ATTRIBUTE, MaterialBuilder
+try:
+    import numpy as _numpy
+except ImportError:
+    _numpy = None  # type: ignore[assignment]
+
+from .import_materials import (
+    KZ2_VERTEX_COLOR_ATTRIBUTE,
+    MaterialBuilder,
+    MaterialBuilderCache,
+)
 from .kz2_assets.animation_graph import animation_state_clip_names
 from .kz2_assets.core import CoreFile, CoreObject, CoreReference
 from .kz2_assets.decoder import CoreDecoder
@@ -157,6 +166,30 @@ class _SkinnedMeshTemplate(_MeshTemplate):
 
 
 @dataclass(frozen=True, slots=True)
+class _StaticInstanceRenderItem:
+    leaf: _MeshLeaf | _SkinnedMeshLeaf
+    template: _MeshTemplate
+    primitive_index: int
+    resource_type: str
+    fake_shadow: bool
+    material_override: bpy.types.Material | None
+
+
+@dataclass(slots=True)
+class _StaticInstanceTemplate:
+    source_collection: bpy.types.Collection
+    first_placement: bpy.types.Object
+    objects: tuple[tuple[bpy.types.Object, Matrix], ...]
+    meshes: int
+    override_materials: tuple[str, ...]
+    collection: bpy.types.Collection | None = None
+    root: bpy.types.Object | None = None
+
+
+_StaticInstanceTemplateKey = tuple[tuple[object, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _EntityArmature:
     object: bpy.types.Object
     decoder: CoreDecoder
@@ -186,6 +219,17 @@ class _EntityRenderReference:
 class _StagedCreationBranch:
     probability: float
     action_indices: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
+class _EntityCollectionTemplate:
+    collection: bpy.types.Collection
+    root: bpy.types.Object
+    meshes: int
+    nested_entity_instances: int
+
+
+_EntityTemplateKey = tuple[str, int, str]
 
 
 def import_core_file(
@@ -538,6 +582,15 @@ def import_psarc_level(
         tuple[int, int, int],
         _SkinnedMeshTemplate,
     ] = {}
+    static_instance_templates: dict[
+        _StaticInstanceTemplateKey,
+        _StaticInstanceTemplate,
+    ] = {}
+    entity_templates: dict[
+        _EntityTemplateKey,
+        _EntityCollectionTemplate,
+    ] = {}
+    material_cache = MaterialBuilderCache()
     total = len(entry_sections)
     for core_number, (entry, path, section_keys) in enumerate(
         entry_sections.values(),
@@ -608,6 +661,7 @@ def import_psarc_level(
                 result.warnings,
                 external_resolver=external_resolver,
                 flip_uv_v=options.flip_uv_v,
+                cache=material_cache,
             )
             if options.import_materials
             else None
@@ -636,6 +690,7 @@ def import_psarc_level(
                 external_resolver,
                 static_templates=static_templates,
                 skinned_templates=skinned_templates,
+                instance_templates=static_instance_templates,
             )
             result.level_instances += len(level_instances)
         if entity_placeholders:
@@ -649,6 +704,7 @@ def import_psarc_level(
                 external_resolver,
                 static_templates=static_templates,
                 skinned_templates=skinned_templates,
+                entity_templates=entity_templates,
                 context=context,
             )
             result.entity_instances += len(entity_placeholders)
@@ -1345,6 +1401,9 @@ def _create_level_static_instances(
     skinned_templates: (
         dict[tuple[int, int, int], _SkinnedMeshTemplate] | None
     ) = None,
+    instance_templates: (
+        dict[_StaticInstanceTemplateKey, _StaticInstanceTemplate] | None
+    ) = None,
 ) -> int:
     placement_objects: dict[int, bpy.types.Object] = {}
     for record, instance in instances:
@@ -1386,6 +1445,8 @@ def _create_level_static_instances(
         static_templates = {}
     if skinned_templates is None:
         skinned_templates = {}
+    if instance_templates is None:
+        instance_templates = {}
     created = 0
     for record, instance in instances:
         placement = placement_objects[record.index]
@@ -1401,88 +1462,281 @@ def _create_level_static_instances(
                 "local mesh leaf"
             )
             continue
-        for leaf in leaves:
-            fake_shadow = _is_fake_shadow_mesh(
-                leaf.decoder,
-                leaf.mesh,
-                external_resolver,
+        render_items = _static_instance_render_items(
+            leaves,
+            instance,
+            record.index,
+            options,
+            result,
+            material_builder,
+            external_resolver,
+            static_templates,
+            skinned_templates,
+            coordinate_basis,
+        )
+        if not render_items:
+            continue
+        template_key = _static_instance_template_key(render_items)
+        shared = instance_templates.get(template_key)
+        if shared is None:
+            objects = tuple(
+                _create_static_instance_render_object(
+                    collection,
+                    placement,
+                    record,
+                    item,
+                    options,
+                )
+                for item in render_items
             )
-            if fake_shadow and not options.import_fake_shadow_meshes:
-                continue
-            leaf_templates: Sequence[_MeshTemplate]
-            if isinstance(leaf, _SkinnedMeshLeaf):
-                leaf_templates = _skinned_mesh_templates(
-                    leaf.decoder,
-                    leaf.record,
-                    leaf.mesh,
-                    options,
-                    result,
-                    material_builder,
-                    external_resolver,
-                    skinned_templates,
-                    coordinate_basis,
-                )
-                resource_type = "SkinnedMeshResource"
-            else:
-                leaf_templates = _static_mesh_templates(
-                    leaf,
-                    options,
-                    result,
-                    material_builder,
-                    external_resolver,
-                    static_templates,
-                    coordinate_basis,
-                )
-                resource_type = "StaticMeshResource"
-            for primitive_index, template in enumerate(leaf_templates):
-                object_name = (
-                    leaf.mesh.prefix.name
-                    or f"{resource_type}_{leaf.record.index:05d}"
-                )
-                mesh_object = bpy.data.objects.new(
-                    f"{object_name}_P{primitive_index:02d}",
-                    template.mesh_data,
-                )
-                collection.objects.link(mesh_object)
-                mesh_object.parent = placement
-                mesh_object.matrix_local = _wrapper_matrix(
-                    leaf.wrapper_transforms,
-                    options,
-                )
-                _set_source_properties(mesh_object, record)
-                mesh_object["kz2_mesh_object_index"] = leaf.record.index
-                mesh_object["kz2_wrapper_path"] = list(leaf.wrapper_path)
-                if fake_shadow:
-                    mesh_object["kz2_fake_shadow_mesh"] = True
-                if isinstance(leaf, _SkinnedMeshLeaf):
-                    mesh_object["kz2_skinned_rest_pose"] = True
-                if leaf.lod_distance is not None:
-                    mesh_object["kz2_lod_distance"] = leaf.lod_distance
-                    mesh_object["kz2_lod_max_distance"] = (
-                        leaf.lod_max_distance
-                    )
-                    if leaf.lod_part_index not in (None, 0):
-                        mesh_object.hide_viewport = True
-                        mesh_object.hide_render = True
-                if leaf.switch_key is not None:
-                    mesh_object["kz2_switch_key"] = leaf.switch_key
-                    mesh_object["kz2_switch_default_key"] = (
-                        leaf.switch_default_key or ""
-                    )
-                    if leaf.switch_key != leaf.switch_default_key:
-                        mesh_object.hide_viewport = True
-                        mesh_object.hide_render = True
-                _apply_instance_material_overrides(
-                    mesh_object,
+            override_materials = tuple(
+                item.material_override.name
+                for item in render_items
+                if item.material_override is not None
+            )
+            _set_static_instance_override_metadata(
+                placement,
+                override_materials,
+            )
+            instance_templates[template_key] = _StaticInstanceTemplate(
+                collection,
+                placement,
+                objects,
+                len(render_items),
+                override_materials,
+            )
+            created += len(render_items)
+            continue
+
+        if shared.collection is None:
+            _promote_static_instance_template(shared, options)
+        _set_static_instance_collection_instance(placement, shared)
+        _set_static_instance_override_metadata(
+            placement,
+            shared.override_materials,
+        )
+        created += shared.meshes
+    return created
+
+
+def _static_instance_render_items(
+    leaves: Sequence[_MeshLeaf | _SkinnedMeshLeaf],
+    instance: StaticMeshInstance,
+    instance_index: int,
+    options: ImportOptions,
+    result: ImportResult,
+    material_builder: MaterialBuilder | None,
+    external_resolver: PsarcResourceResolver | None,
+    static_templates: dict[tuple[int, int, int], _MeshTemplate],
+    skinned_templates: dict[
+        tuple[int, int, int],
+        _SkinnedMeshTemplate,
+    ],
+    coordinate_basis: Matrix | None,
+) -> tuple[_StaticInstanceRenderItem, ...]:
+    items = []
+    for leaf in leaves:
+        fake_shadow = _is_fake_shadow_mesh(
+            leaf.decoder,
+            leaf.mesh,
+            external_resolver,
+        )
+        if fake_shadow and not options.import_fake_shadow_meshes:
+            continue
+        leaf_templates: Sequence[_MeshTemplate]
+        if isinstance(leaf, _SkinnedMeshLeaf):
+            leaf_templates = _skinned_mesh_templates(
+                leaf.decoder,
+                leaf.record,
+                leaf.mesh,
+                options,
+                result,
+                material_builder,
+                external_resolver,
+                skinned_templates,
+                coordinate_basis,
+            )
+            resource_type = "SkinnedMeshResource"
+        else:
+            leaf_templates = _static_mesh_templates(
+                leaf,
+                options,
+                result,
+                material_builder,
+                external_resolver,
+                static_templates,
+                coordinate_basis,
+            )
+            resource_type = "StaticMeshResource"
+        for primitive_index, template in enumerate(leaf_templates):
+            material_override = (
+                _resolve_instance_material_override(
                     template.render_effect,
                     template.render_effect_decoder,
                     instance,
                     leaf,
-                    record.index,
+                    instance_index,
                     material_builder,
                 )
-                created += 1
-    return created
+                if template.mesh_data.materials
+                else None
+            )
+            items.append(
+                _StaticInstanceRenderItem(
+                    leaf,
+                    template,
+                    primitive_index,
+                    resource_type,
+                    fake_shadow,
+                    material_override,
+                )
+            )
+    return tuple(items)
+
+
+def _static_instance_template_key(
+    items: tuple[_StaticInstanceRenderItem, ...],
+) -> _StaticInstanceTemplateKey:
+    return tuple(
+        (
+            item.template.mesh_data.as_pointer(),
+            item.primitive_index,
+            item.leaf.wrapper_path,
+            tuple(
+                tuple(tuple(row) for row in transform)
+                for transform in item.leaf.wrapper_transforms
+            ),
+            item.leaf.lod_distance,
+            item.leaf.lod_max_distance,
+            item.leaf.lod_part_index,
+            item.leaf.switch_key,
+            item.leaf.switch_default_key,
+            item.fake_shadow,
+            isinstance(item.leaf, _SkinnedMeshLeaf),
+            (
+                0
+                if item.material_override is None
+                else item.material_override.as_pointer()
+            ),
+        )
+        for item in items
+    )
+
+
+def _create_static_instance_render_object(
+    collection: bpy.types.Collection,
+    placement: bpy.types.Object,
+    source_record: CoreObject,
+    item: _StaticInstanceRenderItem,
+    options: ImportOptions,
+) -> tuple[bpy.types.Object, Matrix]:
+    leaf = item.leaf
+    object_name = (
+        leaf.mesh.prefix.name
+        or f"{item.resource_type}_{leaf.record.index:05d}"
+    )
+    mesh_object = bpy.data.objects.new(
+        f"{object_name}_P{item.primitive_index:02d}",
+        item.template.mesh_data,
+    )
+    collection.objects.link(mesh_object)
+    mesh_object.parent = placement
+    local_matrix = _wrapper_matrix(leaf.wrapper_transforms, options)
+    mesh_object.matrix_local = local_matrix
+    _set_source_properties(mesh_object, source_record)
+    mesh_object["kz2_mesh_object_index"] = leaf.record.index
+    mesh_object["kz2_wrapper_path"] = list(leaf.wrapper_path)
+    if item.fake_shadow:
+        mesh_object["kz2_fake_shadow_mesh"] = True
+    if isinstance(leaf, _SkinnedMeshLeaf):
+        mesh_object["kz2_skinned_rest_pose"] = True
+    if leaf.lod_distance is not None:
+        mesh_object["kz2_lod_distance"] = leaf.lod_distance
+        mesh_object["kz2_lod_max_distance"] = leaf.lod_max_distance
+        if leaf.lod_part_index not in (None, 0):
+            mesh_object.hide_viewport = True
+            mesh_object.hide_render = True
+    if leaf.switch_key is not None:
+        mesh_object["kz2_switch_key"] = leaf.switch_key
+        mesh_object["kz2_switch_default_key"] = (
+            leaf.switch_default_key or ""
+        )
+        if leaf.switch_key != leaf.switch_default_key:
+            mesh_object.hide_viewport = True
+            mesh_object.hide_render = True
+    _assign_instance_material_override(
+        mesh_object,
+        item.material_override,
+        source_record.index,
+    )
+    return mesh_object, local_matrix
+
+
+def _promote_static_instance_template(
+    template: _StaticInstanceTemplate,
+    options: ImportOptions,
+) -> None:
+    collection = bpy.data.collections.new(
+        f"KZ2_{template.first_placement.name}_Template"
+    )
+    collection["kz2_static_instance_template"] = True
+    collection["kz2_static_instance_count"] = 0
+    root = bpy.data.objects.new(
+        f"{template.first_placement.name} Template Root",
+        None,
+    )
+    root.empty_display_type = "PLAIN_AXES"
+    root.empty_display_size = max(0.001, options.global_scale * 0.001)
+    root.hide_render = True
+    root["kz2_static_instance_template_root"] = True
+    collection.objects.link(root)
+
+    for mesh_object, local_matrix in template.objects:
+        collection.objects.link(mesh_object)
+        template.source_collection.objects.unlink(mesh_object)
+        mesh_object.parent = root
+        mesh_object.matrix_local = local_matrix
+        for key in (
+            "kz2_object_index",
+            "kz2_object_id",
+            "kz2_type",
+            "kz2_material_override_instance",
+        ):
+            if key in mesh_object:
+                del mesh_object[key]
+        mesh_object["kz2_static_instance_template_object"] = True
+
+    template.collection = collection
+    template.root = root
+    _set_static_instance_collection_instance(
+        template.first_placement,
+        template,
+    )
+
+
+def _set_static_instance_collection_instance(
+    placement: bpy.types.Object,
+    template: _StaticInstanceTemplate,
+) -> None:
+    if template.collection is None:
+        raise RuntimeError("static instance template was not promoted")
+    placement.instance_type = "COLLECTION"
+    placement.instance_collection = template.collection
+    placement["kz2_static_collection_instance"] = True
+    placement["kz2_static_template_collection"] = template.collection.name
+    template.collection["kz2_static_instance_count"] = (
+        int(template.collection["kz2_static_instance_count"]) + 1
+    )
+
+
+def _set_static_instance_override_metadata(
+    placement: bpy.types.Object,
+    material_names: tuple[str, ...],
+) -> None:
+    if not material_names:
+        return
+    placement["kz2_material_override_count"] = len(material_names)
+    placement["kz2_material_override_materials"] = list(material_names)
 
 
 def _create_level_entity_instances(
@@ -1498,6 +1752,9 @@ def _create_level_entity_instances(
     skinned_templates: (
         dict[tuple[int, int, int], _SkinnedMeshTemplate] | None
     ) = None,
+    entity_templates: (
+        dict[_EntityTemplateKey, _EntityCollectionTemplate] | None
+    ) = None,
     context: bpy.types.Context | None = None,
 ) -> int:
     coordinate_basis = _map_coordinate_basis() if options.convert_map_axes else None
@@ -1505,6 +1762,8 @@ def _create_level_entity_instances(
         static_templates = {}
     if skinned_templates is None:
         skinned_templates = {}
+    if entity_templates is None:
+        entity_templates = {}
     created = 0
 
     for record, placeholder in placeholders:
@@ -1547,26 +1806,15 @@ def _create_level_entity_instances(
         )
         placement["kz2_entity_resource_source"] = entity.decoder.core.source
 
-        created += _create_entity_render_objects(
-            collection,
-            placement,
-            entity,
-            f"{record.display_id} ({placeholder.resource_name})",
-            record,
-            options,
-            result,
-            material_builder,
-            external_resolver,
-            static_templates,
-            skinned_templates,
-            coordinate_basis,
-            context=context,
+        template_key = (
+            entity.decoder.core.source,
+            entity.record.index,
+            entity.record.display_id,
         )
-        if context is not None:
-            created += _create_staged_destruction_entities(
+        template = entity_templates.get(template_key)
+        if template is None:
+            template = _create_entity_collection_template(
                 context,
-                collection,
-                placement,
                 entity,
                 options,
                 result,
@@ -1574,8 +1822,117 @@ def _create_level_entity_instances(
                 external_resolver,
                 static_templates,
                 skinned_templates,
+                coordinate_basis,
             )
+            entity_templates[template_key] = template
+        else:
+            result.entity_instances += template.nested_entity_instances
+        _set_entity_collection_instance(placement, template)
+        created += template.meshes
     return created
+
+
+def _create_entity_collection_template(
+    context: bpy.types.Context | None,
+    entity: ResolvedResource,
+    options: ImportOptions,
+    result: ImportResult,
+    material_builder: MaterialBuilder | None,
+    external_resolver: PsarcResourceResolver | None,
+    static_templates: dict[tuple[int, int, int], _MeshTemplate],
+    skinned_templates: dict[
+        tuple[int, int, int],
+        _SkinnedMeshTemplate,
+    ],
+    coordinate_basis: Matrix | None,
+) -> _EntityCollectionTemplate:
+    entity_value = entity.value
+    if not isinstance(entity_value, EntityResource):
+        raise TypeError("entity collection templates require EntityResource")
+
+    entity_name = (
+        entity_value.prefix.name
+        or f"{entity.record.type_name}_{entity.record.index:05d}"
+    )
+    template_collection = bpy.data.collections.new(
+        f"KZ2_{entity_name}_Template"
+    )
+    template_collection["kz2_entity_template"] = True
+    template_collection["kz2_entity_resource_class"] = entity.record.type_name
+    template_collection["kz2_entity_resource_name"] = entity_value.prefix.name
+    template_collection["kz2_entity_resource_object_id"] = (
+        entity.record.display_id
+    )
+    template_collection["kz2_entity_resource_source"] = (
+        entity.decoder.core.source
+    )
+    template_collection["kz2_entity_instance_count"] = 0
+
+    root = bpy.data.objects.new(f"{entity_name} Template Root", None)
+    root.empty_display_type = "PLAIN_AXES"
+    root.empty_display_size = max(0.001, options.global_scale * 0.001)
+    root.hide_render = True
+    template_collection.objects.link(root)
+    _set_source_properties(root, entity.record)
+    root["kz2_entity_template_root"] = True
+    root["kz2_entity_resource_class"] = entity.record.type_name
+    root["kz2_entity_resource_name"] = entity_value.prefix.name
+    root["kz2_entity_resource_object_id"] = entity.record.display_id
+    root["kz2_entity_resource_source"] = entity.decoder.core.source
+
+    nested_before = result.entity_instances
+    meshes = _create_entity_render_objects(
+        template_collection,
+        root,
+        entity,
+        f"{entity.record.display_id} ({entity_name}, shared template)",
+        entity.record,
+        options,
+        result,
+        material_builder,
+        external_resolver,
+        static_templates,
+        skinned_templates,
+        coordinate_basis,
+        context=context,
+    )
+    if context is not None:
+        meshes += _create_staged_destruction_entities(
+            context,
+            template_collection,
+            root,
+            entity,
+            options,
+            result,
+            material_builder,
+            external_resolver,
+            static_templates,
+            skinned_templates,
+        )
+    return _EntityCollectionTemplate(
+        template_collection,
+        root,
+        meshes,
+        result.entity_instances - nested_before,
+    )
+
+
+def _set_entity_collection_instance(
+    placement: bpy.types.Object,
+    template: _EntityCollectionTemplate,
+) -> None:
+    placement.instance_type = "COLLECTION"
+    placement.instance_collection = template.collection
+    placement["kz2_entity_collection_instance"] = True
+    placement["kz2_entity_template_collection"] = template.collection.name
+    template.collection["kz2_entity_instance_count"] = (
+        int(template.collection["kz2_entity_instance_count"]) + 1
+    )
+    for key, value in template.root.items():
+        if key.startswith("kz2_model_proxy") or key == (
+            "kz2_staged_destruction_debris_count"
+        ):
+            placement[key] = value
 
 
 def _create_entity_render_objects(
@@ -3031,8 +3388,31 @@ def _apply_instance_material_overrides(
     instance_index: int,
     material_builder: MaterialBuilder | None,
 ) -> None:
+    material = _resolve_instance_material_override(
+        render_effect,
+        render_effect_decoder,
+        instance,
+        leaf,
+        instance_index,
+        material_builder,
+    )
+    _assign_instance_material_override(
+        mesh_object,
+        material,
+        instance_index,
+    )
+
+
+def _resolve_instance_material_override(
+    render_effect: CoreReference,
+    render_effect_decoder: CoreDecoder,
+    instance: StaticMeshInstance,
+    leaf: _MeshLeaf | _SkinnedMeshLeaf,
+    instance_index: int,
+    material_builder: MaterialBuilder | None,
+) -> bpy.types.Material | None:
     if material_builder is None:
-        return
+        return None
     for mesh_override in instance.shader_overrides.mesh_overrides:
         if (
             mesh_override.mesh != instance.static_model
@@ -3042,18 +3422,33 @@ def _apply_instance_material_overrides(
         for effect_override in mesh_override.render_effect_overrides:
             if effect_override.render_effect != render_effect:
                 continue
-            material = material_builder.material_with_overrides(
+            if (
+                not effect_override.texture_overrides
+                and not effect_override.variable_overrides
+            ):
+                return None
+            return material_builder.material_with_overrides(
                 render_effect,
                 effect_override.texture_overrides,
                 effect_override.variable_overrides,
                 instance_key=instance_index,
                 decoder=render_effect_decoder,
             )
-            if material is not None and mesh_object.material_slots:
-                slot = mesh_object.material_slots[0]
-                slot.link = "OBJECT"
-                slot.material = material
-            return
+    return None
+
+
+def _assign_instance_material_override(
+    mesh_object: bpy.types.Object,
+    material: bpy.types.Material | None,
+    instance_index: int,
+) -> None:
+    if material is None or not mesh_object.material_slots:
+        return
+    slot = mesh_object.material_slots[0]
+    slot.link = "OBJECT"
+    slot.material = material
+    mesh_object["kz2_material_override_instance"] = instance_index
+    mesh_object["kz2_material_override_material"] = material.name
 
 
 def _map_coordinate_basis() -> Matrix:
@@ -3297,7 +3692,19 @@ def _create_mesh_data(
                 for position in positions
             )
 
-    if coordinate_basis is None:
+    use_bulk_topology = _numpy is not None and coordinate_basis is None
+    if use_bulk_topology:
+        if positions:
+            position_array = _numpy.asarray(positions, dtype=_numpy.float32)
+            if position_array.ndim != 2 or position_array.shape[1] < 3:
+                raise ValueError(f"{name}: invalid position array shape")
+            scaled = _numpy.ascontiguousarray(
+                position_array[:, :3] * options.global_scale,
+                dtype=_numpy.float32,
+            )
+        else:
+            scaled = _numpy.empty((0, 3), dtype=_numpy.float32)
+    elif coordinate_basis is None:
         scaled = tuple(
             tuple(component * options.global_scale for component in position)
             for position in positions
@@ -3311,24 +3718,66 @@ def _create_mesh_data(
             )
             for position in positions
         )
-    indexes = tuple(index + primitive.base_vertex for index in index_array.indexes)
-    if indexes and max(indexes) >= len(scaled):
-        raise ValueError(
-            f"{name}: index {max(indexes)} exceeds {len(scaled)} vertices"
+    if use_bulk_topology:
+        indexes = _numpy.asarray(index_array.indexes, dtype=_numpy.int64)
+        indexes = indexes + primitive.base_vertex
+        maximum_index = int(indexes.max()) if indexes.size else None
+    else:
+        indexes = tuple(
+            index + primitive.base_vertex for index in index_array.indexes
         )
-    faces = [
-        (indexes[index], indexes[index + 1], indexes[index + 2])
-        for index in range(0, len(indexes), 3)
-    ]
+        maximum_index = max(indexes) if indexes else None
+    if maximum_index is not None and maximum_index >= len(scaled):
+        raise ValueError(
+            f"{name}: index {maximum_index} exceeds {len(scaled)} vertices"
+        )
+    if len(indexes) % 3:
+        raise ValueError(
+            f"{name}: triangle index count {len(indexes)} is not divisible by 3"
+        )
 
     mesh_data = bpy.data.meshes.new(name)
-    mesh_data.from_pydata(scaled, (), faces)
-    if mesh_data.validate(clean_customdata=False):
+    if use_bulk_topology:
+        bulk_indexes = _numpy.ascontiguousarray(
+            indexes,
+            dtype=_numpy.int32,
+        )
+        mesh_data.vertices.add(len(scaled))
+        mesh_data.vertices.foreach_set("co", scaled.ravel())
+        mesh_data.loops.add(len(bulk_indexes))
+        mesh_data.loops.foreach_set("vertex_index", bulk_indexes)
+        polygon_count = len(bulk_indexes) // 3
+        mesh_data.polygons.add(polygon_count)
+        if polygon_count:
+            mesh_data.polygons.foreach_set(
+                "loop_start",
+                _numpy.arange(
+                    0,
+                    len(bulk_indexes),
+                    3,
+                    dtype=_numpy.int32,
+                ),
+            )
+            mesh_data.polygons.foreach_set(
+                "loop_total",
+                _numpy.full(polygon_count, 3, dtype=_numpy.int32),
+            )
+    else:
+        faces = [
+            (indexes[index], indexes[index + 1], indexes[index + 2])
+            for index in range(0, len(indexes), 3)
+        ]
+        mesh_data.from_pydata(scaled, (), faces)
+    if use_bulk_topology:
+        mesh_data.update(calc_edges=True)
+    repaired_geometry = mesh_data.validate(clean_customdata=False)
+    if repaired_geometry:
         _LOG.warning(
             "%s: repaired invalid or duplicate triangle geometry",
             name,
         )
-    mesh_data.update(calc_edges=True)
+    if repaired_geometry or not use_bulk_topology:
+        mesh_data.update(calc_edges=True)
 
     normals = normal_override
     if normals is None:
@@ -3343,11 +3792,17 @@ def _create_mesh_data(
                 tuple(coordinate_basis @ Vector(normal)) for normal in normals
             )
         mesh_data.normals_split_custom_set_from_vertices(normals)
+    elif use_bulk_topology and mesh_data.polygons:
+        mesh_data.polygons.foreach_set(
+            "use_smooth",
+            _numpy.zeros(len(mesh_data.polygons), dtype=_numpy.bool_),
+        )
 
-    # Resolve each loop's vertex once and bulk-write UV layers with
-    # foreach_set; per-loop RNA assignment dominates import time on large
-    # level meshes.
-    loop_vertices = [0] * len(mesh_data.loops)
+    loop_vertices = (
+        _numpy.empty(len(mesh_data.loops), dtype=_numpy.int32)
+        if _numpy is not None
+        else [0] * len(mesh_data.loops)
+    )
     mesh_data.loops.foreach_get("vertex_index", loop_vertices)
     colors = decode_semantic(vertex_array, VertexSemantic.COLOR)
     if colors is not None and len(colors) == len(mesh_data.vertices):
@@ -3356,9 +3811,30 @@ def _create_mesh_data(
             type="FLOAT_COLOR",
             domain="CORNER",
         )
-        color_attribute.data.foreach_set(
-            "color",
-            [
+        color_data = None
+        if _numpy is not None:
+            try:
+                source_colors = _numpy.asarray(
+                    colors,
+                    dtype=_numpy.float32,
+                )
+            except (TypeError, ValueError):
+                source_colors = None
+            if source_colors is not None and source_colors.ndim == 2:
+                vertex_colors = _numpy.zeros(
+                    (len(source_colors), 4),
+                    dtype=_numpy.float32,
+                )
+                vertex_colors[:, 3] = 1.0
+                component_count = min(4, source_colors.shape[1])
+                vertex_colors[:, :component_count] = source_colors[
+                    :, :component_count
+                ]
+                color_data = _numpy.ascontiguousarray(
+                    vertex_colors[loop_vertices]
+                ).ravel()
+        if color_data is None:
+            color_data = [
                 (
                     color[component]
                     if component < len(color)
@@ -3367,8 +3843,8 @@ def _create_mesh_data(
                 for vertex_index in loop_vertices
                 for color in (colors[vertex_index],)
                 for component in range(4)
-            ],
-        )
+            ]
+        color_attribute.data.foreach_set("color", color_data)
     for uv_index, semantic in enumerate(
         (
             VertexSemantic.UV0,
@@ -3383,30 +3859,70 @@ def _create_mesh_data(
         values = decode_semantic(vertex_array, semantic)
         if values is None:
             continue
-        vertex_pairs = [
-            blender_uv_pairs(value, flip_v=options.flip_uv_v)
-            for value in values
-        ]
+        source_uvs = None
+        diffuse_uvs = None
+        if _numpy is not None:
+            try:
+                uv_values = _numpy.asarray(values, dtype=_numpy.float32)
+            except (TypeError, ValueError):
+                uv_values = None
+            if (
+                uv_values is not None
+                and uv_values.ndim == 2
+                and uv_values.shape[1] >= 2
+            ):
+                source_uvs = _numpy.ascontiguousarray(uv_values[:, :2])
+                if options.flip_uv_v:
+                    source_uvs[:, 1] = 1.0 - source_uvs[:, 1]
+                if uv_values.shape[1] >= 4:
+                    diffuse_uvs = _numpy.ascontiguousarray(
+                        uv_values[:, 2:4]
+                    )
+                    if not options.flip_uv_v:
+                        diffuse_uvs[:, 1] = 1.0 - diffuse_uvs[:, 1]
+                else:
+                    diffuse_uvs = source_uvs
+        if source_uvs is None:
+            vertex_pairs = [
+                blender_uv_pairs(value, flip_v=options.flip_uv_v)
+                for value in values
+            ]
         layer = mesh_data.uv_layers.new(name=f"UV{uv_index}")
-        layer.data.foreach_set(
-            "uv",
-            [
-                component
-                for vertex_index in loop_vertices
-                for component in vertex_pairs[vertex_index][0]
-            ],
-        )
+        if source_uvs is not None:
+            layer.data.foreach_set(
+                "uv",
+                _numpy.ascontiguousarray(
+                    source_uvs[loop_vertices]
+                ).ravel(),
+            )
+        else:
+            layer.data.foreach_set(
+                "uv",
+                [
+                    component
+                    for vertex_index in loop_vertices
+                    for component in vertex_pairs[vertex_index][0]
+                ],
+            )
         if semantic != VertexSemantic.UV0:
             continue
         diffuse_layer = mesh_data.uv_layers.new(name="DiffuseUV")
-        diffuse_layer.data.foreach_set(
-            "uv",
-            [
-                component
-                for vertex_index in loop_vertices
-                for component in vertex_pairs[vertex_index][1]
-            ],
-        )
+        if diffuse_uvs is not None:
+            diffuse_layer.data.foreach_set(
+                "uv",
+                _numpy.ascontiguousarray(
+                    diffuse_uvs[loop_vertices]
+                ).ravel(),
+            )
+        else:
+            diffuse_layer.data.foreach_set(
+                "uv",
+                [
+                    component
+                    for vertex_index in loop_vertices
+                    for component in vertex_pairs[vertex_index][1]
+                ],
+            )
         mesh_data.uv_layers.active = diffuse_layer
         diffuse_layer.active_render = True
     return mesh_data

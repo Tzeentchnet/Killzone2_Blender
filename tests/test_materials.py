@@ -1906,6 +1906,148 @@ class MaterialNodeTests(unittest.TestCase):
         bpy.data.materials.remove(self.material)
         bpy.data.images.remove(self.image)
 
+    def test_external_parse_failure_is_reported_without_aborting(self) -> None:
+        from io_scene_killzone2.import_materials import MaterialBuilder
+        from io_scene_killzone2.kz2_assets.core import CoreReference
+        from io_scene_killzone2.kz2_assets.errors import FormatError
+
+        class FailingResolver:
+            def add_requested_ids(self, external_ids: set[str]) -> None:
+                self.requested_ids = external_ids
+
+            def resolve(
+                self,
+                external_id: str,
+                *,
+                expected_type: str | None = None,
+            ):
+                raise FormatError(
+                    "all matching resource definitions failed to parse",
+                    expected=expected_type,
+                    observed=external_id,
+                )
+
+        warnings: list[str] = []
+        resolver = FailingResolver()
+        builder = MaterialBuilder(
+            decoder=None,
+            warnings=warnings,
+            external_resolver=resolver,
+        )
+
+        resolved = builder._resolve_texture(
+            CoreReference(external_id="broken-texture")
+        )
+
+        self.assertIsNone(resolved)
+        self.assertEqual({"broken-texture"}, resolver.requested_ids)
+        self.assertEqual(1, len(warnings))
+        self.assertIn("Texture 'broken-texture' could not be resolved", warnings[0])
+        self.assertIn(
+            "all matching resource definitions failed to parse",
+            warnings[0],
+        )
+
+    def test_missing_external_resolver_is_reported(self) -> None:
+        from io_scene_killzone2.import_materials import MaterialBuilder
+        from io_scene_killzone2.kz2_assets.core import CoreReference
+
+        warnings: list[str] = []
+        builder = MaterialBuilder(decoder=None, warnings=warnings)
+
+        resolved = builder._resolve_texture(
+            CoreReference(external_id="missing-texture")
+        )
+
+        self.assertIsNone(resolved)
+        self.assertEqual(
+            ["Texture 'missing-texture' could not be resolved"],
+            warnings,
+        )
+
+    def test_identical_overrides_share_material_across_builders(self) -> None:
+        from io_scene_killzone2.import_materials import (
+            MaterialBuilder,
+            MaterialBuilderCache,
+        )
+        from io_scene_killzone2.kz2_assets.core import CoreReference
+        from io_scene_killzone2.kz2_assets.level import VariableOverride
+
+        cache = MaterialBuilderCache()
+        first_builder = MaterialBuilder(
+            decoder=object(),
+            warnings=[],
+            cache=cache,
+        )
+        second_builder = MaterialBuilder(
+            decoder=object(),
+            warnings=[],
+            cache=cache,
+        )
+        reference = CoreReference(external_id="shared-effect")
+        first_override = VariableOverride(
+            "inVariable0",
+            4,
+            bytes(16),
+            CoreReference(external_id="animator-a"),
+        )
+        equivalent_override = VariableOverride(
+            "inVariable0",
+            4,
+            bytes(16),
+            CoreReference(external_id="animator-b"),
+        )
+        distinct_override = VariableOverride(
+            "inVariable0",
+            4,
+            b"\x01" + bytes(15),
+            CoreReference(external_id="animator-a"),
+        )
+        original_material_for = MaterialBuilder.material_for
+
+        def material_for(_builder, _reference, **_kwargs):
+            return self.material
+
+        MaterialBuilder.material_for = material_for
+        created = []
+        try:
+            first = first_builder.material_with_overrides(
+                reference,
+                (),
+                (first_override,),
+                instance_key=12,
+            )
+            second = second_builder.material_with_overrides(
+                reference,
+                (),
+                (equivalent_override,),
+                instance_key=99,
+            )
+            self.assertIs(first, second)
+            self.assertEqual(1, first_builder.materials_created)
+            self.assertEqual(0, second_builder.materials_created)
+            self.assertEqual(12, first["kz2_instance_override"])
+            self.assertTrue(first["kz2_instance_override_shared"])
+            self.assertEqual(
+                2,
+                first["kz2_instance_override_use_count"],
+            )
+
+            distinct = second_builder.material_with_overrides(
+                reference,
+                (),
+                (distinct_override,),
+                instance_key=100,
+            )
+            self.assertIsNot(first, distinct)
+            self.assertEqual(1, second_builder.materials_created)
+            self.assertEqual(2, len(cache.override_materials))
+            created.extend((first, distinct))
+        finally:
+            MaterialBuilder.material_for = original_material_for
+            for material in created:
+                bpy.data.materials.remove(material)
+
     def test_tangent_normal_compensates_for_imported_v_flip(self) -> None:
         from io_scene_killzone2.import_materials import MaterialBuilder
 

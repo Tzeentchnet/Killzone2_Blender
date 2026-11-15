@@ -3,6 +3,39 @@
 This file records user-visible extension changes and significant validation
 results.
 
+## Unreleased
+
+### Fixed
+
+- Complete campaign-map imports no longer stop after the first CORE when an
+  optional material texture exists only in retail COREs with an unsupported
+  allocation-list encoding. The texture remains explicitly unresolved in the
+  material preview, the parse failure is reported as an import warning, and
+  valid terrain, placements, entities, and later sections continue importing.
+
+### Performance
+
+- Complete-level entity props now use collection instances backed by one
+  shared object hierarchy per resolved entity resource. The cache spans CORE
+  sections, while every placement retains its own transform and source
+  metadata.
+- Complete-level material caches now span CORE sections. Static placements
+  with the same base effect, resolved images, sampler state, and variable
+  values reuse one override material instead of copying the complete node
+  graph for every instance; per-object attribution remains available.
+- Repeated static-placement hierarchies now become collection instances when
+  their mesh datablocks, wrapper transforms, LOD/switch visibility,
+  fake-shadow state, and resolved override materials match. The first
+  occurrence stays direct unless a second match appears, so unique environment
+  pieces do not gain template-collection overhead.
+- Blender 5.2 level mesh creation now allocates vertices, loops, and polygons
+  in bulk and fills them from contiguous NumPy arrays. Corner colors and UVs
+  are gathered with NumPy before `foreach_set`; the Python `from_pydata` path
+  remains available when NumPy is unavailable.
+- A synthetic 50,000-triangle mesh with positions, normals, colors, and packed
+  UVs improved from **160.9 ms to 68.6 ms** best-of-three on Blender 5.2.2
+  (**2.35x faster**) with unchanged topology and attribute tests.
+
 ## 0.5.14 - 2026-11-14
 
 ### Added

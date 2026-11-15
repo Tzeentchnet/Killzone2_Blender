@@ -124,7 +124,15 @@ placements and mesh-backed `EntityPlaceHolder` props. Materials and textures,
 entity props, skybox geometry, UV flipping, and scale can be controlled in the
 sidebar. Gameplay scripts are never executed, and parsed collision, lights,
 particles, zones, audio, and AI metadata do not yet all have Blender object
-adapters.
+adapters. Entity props use shared collection templates during level imports,
+so repeated placements keep independent transforms and source metadata without
+duplicating the full Blender object hierarchy. Identical static-placement
+material overrides also share one material datablock across map sections while
+retaining object-linked attribution for each placement. A repeated
+`StaticMeshInstance` with identical geometry, wrapper transforms, visibility,
+and resolved override materials is promoted to a shared collection template
+when its second placement is encountered; unique environment pieces remain
+directly editable objects.
 
 ![Imported Killzone 2 level geometry and props with decoded materials and textures](docs/images/Blender_KZ2_MapImport.png)
 
@@ -151,8 +159,10 @@ Complete levels can contain hundreds of megabytes of optimized CORE data and
 thousands of placements, so an entire-map import can take several minutes.
 Import one section first when validating settings. The importer opens the
 PSARC once, reuses the persistent SQLite dependency resolver and mesh-template
-caches, and imports each physical CORE only once even when multiple sections
-reference it.
+caches, imports each physical CORE only once even when multiple sections
+reference it, and uses Blender 5.2's bundled NumPy for bulk mesh and corner
+attribute creation. Optional preview textures that cannot be parsed are
+reported as warnings without discarding valid map geometry.
 
 
 ### Cached entity animations

@@ -150,6 +150,18 @@ Source order, keys, transforms, and distances are preserved. The exact LOD
 comparison rule, equality behavior, origin, and distance unit are not proven,
 so Blender initially hides non-primary variants.
 
+### Blender mesh construction
+
+On Blender 5.2, vertices, triangle loops, and polygons are allocated in bulk
+and populated with `foreach_set` from contiguous NumPy arrays. Corner colors
+and UVs use the same bulk path after gathering values by loop vertex. The
+importer still validates source topology before assigning normals and
+attributes, and falls back to `Mesh.from_pydata` if NumPy is unavailable.
+
+Meshes with valid source normals use those custom normals without allocating
+Blender's redundant `sharp_face` attribute. Meshes without valid custom
+normals retain flat shading.
+
 ## UV interpretation
 
 With the default V flip, an ordinary two-component UV is converted from

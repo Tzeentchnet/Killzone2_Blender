@@ -32,22 +32,29 @@ KZ2_VERTEX_COLOR_ATTRIBUTE = "KZ2Color"
 
 
 @dataclass(slots=True)
+class MaterialBuilderCache:
+    images: dict[tuple[str, int, bool], bpy.types.Image | None] = field(
+        default_factory=dict
+    )
+    materials: dict[
+        tuple[str, int, int, bool],
+        bpy.types.Material,
+    ] = field(default_factory=dict)
+    override_materials: dict[
+        tuple[object, ...],
+        bpy.types.Material,
+    ] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class MaterialBuilder:
     decoder: CoreDecoder
     warnings: list[str]
     external_resolver: ResourceResolver | None = None
     flip_uv_v: bool = True
+    cache: MaterialBuilderCache = field(default_factory=MaterialBuilderCache)
     images_created: int = 0
     materials_created: int = 0
-    _images: dict[tuple[str, int, bool], bpy.types.Image | None] = field(
-        default_factory=dict
-    )
-    _materials: dict[tuple[str, int, int], bpy.types.Material] = field(
-        default_factory=dict
-    )
-    _override_materials: dict[tuple[object, ...], bpy.types.Material] = field(
-        default_factory=dict
-    )
     _warned: set[str] = field(default_factory=set)
 
     def assign(
@@ -75,17 +82,14 @@ class MaterialBuilder:
             expected_type="RenderEffectResource",
         )
         if resolved is None:
-            if reference.external_id is not None:
-                self._warn_once(
-                    f"Render effect {reference.external_id!r} could not be resolved"
-                )
             return None
         key = (
             resolved.decoder.core.source,
             resolved.record.index,
             technique_index,
+            self.flip_uv_v,
         )
-        existing = self._materials.get(key)
+        existing = self.cache.materials.get(key)
         if existing is not None:
             return existing
 
@@ -112,7 +116,7 @@ class MaterialBuilder:
             technique_index,
             resolved.decoder,
         )
-        self._materials[key] = material
+        self.cache.materials[key] = material
         self.materials_created += 1
         return material
 
@@ -127,18 +131,6 @@ class MaterialBuilder:
         decoder: CoreDecoder | None = None,
     ) -> bpy.types.Material | None:
         source_decoder = decoder or self.decoder
-        key = (
-            source_decoder.core.source,
-            reference.local_index,
-            reference.external_id,
-            technique_index,
-            instance_key,
-            texture_overrides,
-            variable_overrides,
-        )
-        existing = self._override_materials.get(key)
-        if existing is not None:
-            return existing
         base = self.material_for(
             reference,
             technique_index=technique_index,
@@ -146,13 +138,48 @@ class MaterialBuilder:
         )
         if base is None:
             return None
-        material = base.copy()
-        material.name = f"{base.name}_I{instance_key:05d}"
-        material["kz2_instance_override"] = instance_key
-        nodes = material.node_tree.nodes if material.node_tree is not None else ()
+
+        prepared_texture_overrides = []
+        texture_signature = []
         for texture_override in texture_overrides:
             resolved = self._resolve_texture(texture_override.texture)
             image = self._image_for(resolved) if resolved is not None else None
+            prepared_texture_overrides.append((texture_override, image))
+            texture_signature.append(
+                (
+                    texture_override.sampler,
+                    0 if image is None else image.as_pointer(),
+                    texture_override.mip_bias_bits,
+                    texture_override.packed_sampler_state,
+                )
+            )
+        variable_signature = tuple(
+            (
+                variable_override.variable,
+                variable_override.variable_type,
+                variable_override.raw_value,
+            )
+            for variable_override in variable_overrides
+        )
+        key = (
+            base.as_pointer(),
+            tuple(texture_signature),
+            variable_signature,
+        )
+        existing = self.cache.override_materials.get(key)
+        if existing is not None:
+            existing["kz2_instance_override_use_count"] = (
+                int(existing["kz2_instance_override_use_count"]) + 1
+            )
+            return existing
+
+        material = base.copy()
+        material.name = f"{base.name}_I{instance_key:05d}"
+        material["kz2_instance_override"] = instance_key
+        material["kz2_instance_override_shared"] = True
+        material["kz2_instance_override_use_count"] = 1
+        nodes = material.node_tree.nodes if material.node_tree is not None else ()
+        for texture_override, image in prepared_texture_overrides:
             for node in nodes:
                 if (
                     node.bl_idname == "ShaderNodeTexImage"
@@ -193,7 +220,7 @@ class MaterialBuilder:
                 mapping = material.node_tree.nodes.get("KZ2_LMUVShift")
                 if mapping is not None:
                     self._set_lightmap_uv_mapping(mapping, values)
-        self._override_materials[key] = material
+        self.cache.override_materials[key] = material
         self.materials_created += 1
         return material
 
@@ -1671,10 +1698,6 @@ class MaterialBuilder:
             expected_type="Texture",
         )
         if resolved is None:
-            if reference.external_id is not None:
-                self._warn_once(
-                    f"Texture {reference.external_id!r} could not be resolved"
-                )
             return None
         if not isinstance(resolved.value, Texture):
             self._warn_once(
@@ -1694,12 +1717,31 @@ class MaterialBuilder:
         if reference.local_index is not None:
             record = decoder.core.objects[reference.local_index]
             return ResolvedResource(decoder, record, decoder.decode(record))
-        if reference.external_id is not None and self.external_resolver is not None:
+        if reference.external_id is not None:
+            if self.external_resolver is None:
+                self._warn_once(
+                    f"{expected_type} {reference.external_id!r} could not be "
+                    "resolved"
+                )
+                return None
             self.external_resolver.add_requested_ids({reference.external_id})
-            return self.external_resolver.resolve(
-                reference.external_id,
-                expected_type=expected_type,
-            )
+            try:
+                resolved = self.external_resolver.resolve(
+                    reference.external_id,
+                    expected_type=expected_type,
+                )
+            except Kz2AssetError as exc:
+                self._warn_once(
+                    f"{expected_type} {reference.external_id!r} could not be "
+                    f"resolved: {exc}"
+                )
+                return None
+            if resolved is None:
+                self._warn_once(
+                    f"{expected_type} {reference.external_id!r} could not be "
+                    "resolved"
+                )
+            return resolved
         return None
 
     def _image_for(
@@ -1722,20 +1764,20 @@ class MaterialBuilder:
             record.index,
             override_non_color,
         )
-        if key in self._images:
-            return self._images[key]
+        if key in self.cache.images:
+            return self.cache.images[key]
         if texture.texture_type == TextureType.CUBEMAP:
             self._warn_once(
                 f"Cubemap texture {record.display_id} is retained but cannot be "
                 "bound directly to a Blender 2D image node"
             )
-            self._images[key] = None
+            self.cache.images[key] = None
             return None
         try:
             surface = decode_texture_surface(texture)
         except (Kz2AssetError, ValueError) as exc:
             self._warn_once(f"Texture {record.display_id} could not be decoded: {exc}")
-            self._images[key] = None
+            self.cache.images[key] = None
             return None
 
         name = texture.prefix.name or f"KZ2_{record.display_id[:12]}"
@@ -1782,7 +1824,7 @@ class MaterialBuilder:
             raise ValueError(
                 f"Could not pack decoded texture {record.display_id}: {exc}"
             ) from exc
-        self._images[key] = image
+        self.cache.images[key] = image
         self.images_created += 1
         return image
 

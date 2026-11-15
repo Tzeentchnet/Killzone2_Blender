@@ -79,6 +79,8 @@ class BlenderBuilderTests(unittest.TestCase):
             [layer.name for layer in mesh.uv_layers],
         )
         self.assertEqual("DiffuseUV", mesh.uv_layers.active.name)
+        self.assertTrue(all(polygon.use_smooth for polygon in mesh.polygons))
+        self.assertIsNone(mesh.attributes.get("sharp_face"))
         color_attribute = mesh.color_attributes["KZ2Color"]
         self.assertEqual("CORNER", color_attribute.domain)
         self.assertEqual("FLOAT_COLOR", color_attribute.data_type)
@@ -130,6 +132,443 @@ class BlenderBuilderTests(unittest.TestCase):
         self.assertIn(
             "duplicate_test: repaired invalid or duplicate triangle geometry",
             captured.output[0],
+        )
+
+    def test_mesh_without_custom_normals_remains_flat_shaded(self) -> None:
+        from io_scene_killzone2.kz2_assets.model import VertexSemantic
+
+        streams, primitive, index_array = _mesh_inputs(
+            self.import_scene,
+            VertexSemantic,
+        )
+        streams.pop(VertexSemantic.NORMAL)
+        original = self.import_scene.decode_semantic
+        self.import_scene.decode_semantic = lambda _array, semantic: streams.get(
+            semantic
+        )
+        try:
+            mesh = self.import_scene._create_mesh_data(
+                "flat_test",
+                primitive,
+                object(),
+                index_array,
+                self.import_scene.ImportOptions(),
+            )
+        finally:
+            self.import_scene.decode_semantic = original
+
+        self.assertTrue(all(not polygon.use_smooth for polygon in mesh.polygons))
+        self.assertIsNotNone(mesh.attributes.get("sharp_face"))
+
+    def test_mesh_builder_retains_python_fallback(self) -> None:
+        from io_scene_killzone2.kz2_assets.model import VertexSemantic
+
+        streams, primitive, index_array = _mesh_inputs(
+            self.import_scene,
+            VertexSemantic,
+        )
+        original_decode = self.import_scene.decode_semantic
+        original_numpy = self.import_scene._numpy
+        self.import_scene.decode_semantic = lambda _array, semantic: streams.get(
+            semantic
+        )
+        self.import_scene._numpy = None
+        try:
+            mesh = self.import_scene._create_mesh_data(
+                "python_fallback_test",
+                primitive,
+                object(),
+                index_array,
+                self.import_scene.ImportOptions(),
+            )
+        finally:
+            self.import_scene.decode_semantic = original_decode
+            self.import_scene._numpy = original_numpy
+
+        self.assertEqual(4, len(mesh.vertices))
+        self.assertEqual(2, len(mesh.polygons))
+        self.assertEqual(
+            ["UV0", "DiffuseUV", "UV1"],
+            [layer.name for layer in mesh.uv_layers],
+        )
+
+    def test_level_entity_props_share_collection_template(self) -> None:
+        from io_scene_killzone2.kz2_assets.core import CoreReference
+        from io_scene_killzone2.kz2_assets.level import EntityPlaceHolder
+        from io_scene_killzone2.kz2_assets.model import (
+            EntityResource,
+            ResourcePrefix,
+        )
+        from io_scene_killzone2.kz2_assets.resolver import ResolvedResource
+
+        identity = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        translated = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (2.0, 0.0, 0.0, 1.0),
+        )
+        null = CoreReference()
+        entity_record = types.SimpleNamespace(
+            index=99,
+            display_id="entity-resource-id",
+            type_name="EntityResource",
+        )
+        entity = ResolvedResource(
+            types.SimpleNamespace(
+                core=types.SimpleNamespace(source="entities.core")
+            ),
+            entity_record,
+            EntityResource(
+                ResourcePrefix("SharedCrate", 0),
+                null,
+                0,
+                null,
+                null,
+                null,
+                (),
+                (),
+                b"",
+            ),
+        )
+        placeholders = (
+            (
+                types.SimpleNamespace(
+                    index=1,
+                    display_id="placement-a-id",
+                    type_name="EntityPlaceHolder",
+                ),
+                EntityPlaceHolder(
+                    "Crate A",
+                    0,
+                    identity,
+                    "EntityResource",
+                    "SharedCrate",
+                    (),
+                    (),
+                    0,
+                ),
+            ),
+            (
+                types.SimpleNamespace(
+                    index=2,
+                    display_id="placement-b-id",
+                    type_name="EntityPlaceHolder",
+                ),
+                EntityPlaceHolder(
+                    "Crate B",
+                    0,
+                    translated,
+                    "EntityResource",
+                    "SharedCrate",
+                    (),
+                    (),
+                    0,
+                ),
+            ),
+        )
+        collections = [
+            bpy.data.collections.new("Section A"),
+            bpy.data.collections.new("Section B"),
+        ]
+        for collection in collections:
+            bpy.context.scene.collection.children.link(collection)
+
+        original_resolve = self.import_scene._resolve_named_entity
+        original_create = self.import_scene._create_entity_render_objects
+        render_calls = 0
+
+        def create_render_objects(collection, placement, *_args, **_kwargs):
+            nonlocal render_calls
+            render_calls += 1
+            mesh = bpy.data.meshes.new("SharedCrateMesh")
+            obj = bpy.data.objects.new("SharedCrateMesh", mesh)
+            collection.objects.link(obj)
+            obj.parent = placement
+            return 1
+
+        self.import_scene._resolve_named_entity = lambda *_args: entity
+        self.import_scene._create_entity_render_objects = (
+            create_render_objects
+        )
+        result = self.import_scene.ImportResult()
+        templates = {}
+        try:
+            created = sum(
+                self.import_scene._create_level_entity_instances(
+                    collection,
+                    types.SimpleNamespace(
+                        core=types.SimpleNamespace(
+                            source=f"section-{index}.core"
+                        )
+                    ),
+                    [placeholder],
+                    self.import_scene.ImportOptions(),
+                    result,
+                    None,
+                    None,
+                    entity_templates=templates,
+                )
+                for index, (collection, placeholder) in enumerate(
+                    zip(collections, placeholders, strict=True)
+                )
+            )
+        finally:
+            self.import_scene._resolve_named_entity = original_resolve
+            self.import_scene._create_entity_render_objects = original_create
+
+        placements = [bpy.data.objects["Crate A"], bpy.data.objects["Crate B"]]
+        self.assertEqual(2, created)
+        self.assertEqual(1, render_calls)
+        self.assertEqual(1, len(templates))
+        self.assertTrue(
+            all(obj.instance_type == "COLLECTION" for obj in placements)
+        )
+        self.assertIs(
+            placements[0].instance_collection,
+            placements[1].instance_collection,
+        )
+        self.assertEqual(
+            2,
+            placements[0].instance_collection[
+                "kz2_entity_instance_count"
+            ],
+        )
+        self.assertEqual(1, len(bpy.data.meshes))
+        self.assertEqual(1, placements[0]["kz2_object_index"])
+        self.assertEqual(2, placements[1]["kz2_object_index"])
+        self.assertAlmostEqual(2.0, placements[1].location.x)
+        template_root = next(
+            obj
+            for obj in placements[0].instance_collection.objects
+            if obj.get("kz2_entity_template_root")
+        )
+        self.assertEqual(99, template_root["kz2_object_index"])
+
+    def test_repeated_static_placement_promotes_singleton_to_template(
+        self,
+    ) -> None:
+        from io_scene_killzone2.kz2_assets.core import CoreReference
+
+        identity = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        translated = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (3.0, 0.0, 0.0, 1.0),
+        )
+        model_reference = CoreReference(external_id="shared-model")
+        instances = (
+            (
+                types.SimpleNamespace(
+                    index=11,
+                    display_id="static-placement-a",
+                    type_name="StaticMeshInstance",
+                ),
+                types.SimpleNamespace(
+                    name="Prop A",
+                    flags=0,
+                    geometry=types.SimpleNamespace(
+                        drawable_state=b"",
+                        world_node=types.SimpleNamespace(
+                            parent=CoreReference(),
+                            orientation=identity,
+                        ),
+                    ),
+                    tail=b"",
+                    static_model=model_reference,
+                    shader_overrides=types.SimpleNamespace(
+                        mesh_overrides=()
+                    ),
+                ),
+            ),
+            (
+                types.SimpleNamespace(
+                    index=12,
+                    display_id="static-placement-b",
+                    type_name="StaticMeshInstance",
+                ),
+                types.SimpleNamespace(
+                    name="Prop B",
+                    flags=0,
+                    geometry=types.SimpleNamespace(
+                        drawable_state=b"",
+                        world_node=types.SimpleNamespace(
+                            parent=CoreReference(),
+                            orientation=translated,
+                        ),
+                    ),
+                    tail=b"",
+                    static_model=model_reference,
+                    shader_overrides=types.SimpleNamespace(
+                        mesh_overrides=()
+                    ),
+                ),
+            ),
+        )
+        mesh_data = bpy.data.meshes.new("SharedStaticMesh")
+        mesh_record = types.SimpleNamespace(index=21)
+        mesh_value = types.SimpleNamespace(
+            prefix=types.SimpleNamespace(name="SharedStaticMesh")
+        )
+        leaf = self.import_scene._MeshLeaf(
+            types.SimpleNamespace(
+                core=types.SimpleNamespace(source="shared-mesh.core")
+            ),
+            mesh_record,
+            mesh_value,
+            (),
+            None,
+            None,
+            None,
+            (),
+            None,
+            None,
+        )
+        mesh_template = self.import_scene._MeshTemplate(
+            mesh_data,
+            CoreReference(),
+            object(),
+        )
+        collections = [
+            bpy.data.collections.new("Static Section A"),
+            bpy.data.collections.new("Static Section B"),
+        ]
+        for collection in collections:
+            bpy.context.scene.collection.children.link(collection)
+
+        original_resolve = self.import_scene._resolve_mesh_leaves
+        original_templates = self.import_scene._static_mesh_templates
+        original_fake_shadow = self.import_scene._is_fake_shadow_mesh
+        self.import_scene._resolve_mesh_leaves = (
+            lambda *_args, **_kwargs: (leaf,)
+        )
+        self.import_scene._static_mesh_templates = (
+            lambda *_args, **_kwargs: (mesh_template,)
+        )
+        self.import_scene._is_fake_shadow_mesh = (
+            lambda *_args, **_kwargs: False
+        )
+        result = self.import_scene.ImportResult()
+        templates = {}
+        options = self.import_scene.ImportOptions()
+        try:
+            first_created = self.import_scene._create_level_static_instances(
+                collections[0],
+                object(),
+                [instances[0]],
+                options,
+                result,
+                None,
+                None,
+                instance_templates=templates,
+            )
+            first = bpy.data.objects["Prop A"]
+            self.assertEqual(1, first_created)
+            self.assertEqual("NONE", first.instance_type)
+            self.assertEqual(2, len(collections[0].objects))
+
+            second_created = self.import_scene._create_level_static_instances(
+                collections[1],
+                object(),
+                [instances[1]],
+                options,
+                result,
+                None,
+                None,
+                instance_templates=templates,
+            )
+        finally:
+            self.import_scene._resolve_mesh_leaves = original_resolve
+            self.import_scene._static_mesh_templates = original_templates
+            self.import_scene._is_fake_shadow_mesh = original_fake_shadow
+
+        second = bpy.data.objects["Prop B"]
+        self.assertEqual(1, second_created)
+        self.assertEqual(1, len(templates))
+        self.assertEqual("COLLECTION", first.instance_type)
+        self.assertEqual("COLLECTION", second.instance_type)
+        self.assertIs(first.instance_collection, second.instance_collection)
+        self.assertEqual(
+            2,
+            first.instance_collection["kz2_static_instance_count"],
+        )
+        self.assertEqual(1, len(collections[0].objects))
+        self.assertEqual(1, len(collections[1].objects))
+        self.assertEqual(1, len(bpy.data.meshes))
+        shared_mesh_objects = [
+            obj
+            for obj in bpy.data.objects
+            if obj.type == "MESH"
+        ]
+        self.assertEqual(1, len(shared_mesh_objects))
+        self.assertTrue(
+            shared_mesh_objects[0]["kz2_static_instance_template_object"]
+        )
+        self.assertNotIn("kz2_object_index", shared_mesh_objects[0])
+        self.assertEqual(11, first["kz2_object_index"])
+        self.assertEqual(12, second["kz2_object_index"])
+        self.assertAlmostEqual(3.0, second.location.x)
+
+    def test_instance_material_override_keeps_object_attribution(self) -> None:
+        from io_scene_killzone2.kz2_assets.core import CoreReference
+
+        base = bpy.data.materials.new("BaseMaterial")
+        override = bpy.data.materials.new("SharedOverride")
+        mesh = bpy.data.meshes.new("OverrideMesh")
+        mesh.materials.append(base)
+        obj = bpy.data.objects.new("OverrideObject", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+
+        model_reference = CoreReference(local_index=3)
+        effect_reference = CoreReference(local_index=7)
+        effect_override = types.SimpleNamespace(
+            render_effect=effect_reference,
+            texture_overrides=(),
+            variable_overrides=(object(),),
+        )
+        instance = types.SimpleNamespace(
+            static_model=model_reference,
+            shader_overrides=types.SimpleNamespace(
+                mesh_overrides=(
+                    types.SimpleNamespace(
+                        mesh=model_reference,
+                        hierarchy_path=(1, 2),
+                        render_effect_overrides=(effect_override,),
+                    ),
+                )
+            ),
+        )
+        material_builder = types.SimpleNamespace(
+            material_with_overrides=lambda *_args, **_kwargs: override
+        )
+
+        self.import_scene._apply_instance_material_overrides(
+            obj,
+            effect_reference,
+            object(),
+            instance,
+            types.SimpleNamespace(wrapper_path=(1, 2)),
+            42,
+            material_builder,
+        )
+
+        self.assertEqual("OBJECT", obj.material_slots[0].link)
+        self.assertIs(override, obj.material_slots[0].material)
+        self.assertEqual(42, obj["kz2_material_override_instance"])
+        self.assertEqual(
+            override.name,
+            obj["kz2_material_override_material"],
         )
 
     def test_skin_weights_are_batched_without_changing_values(self) -> None:
