@@ -14,8 +14,8 @@ from io_scene_killzone2.kz2_assets.edge_animation import (
 )
 from io_scene_killzone2.kz2_assets.errors import FormatError
 from io_scene_killzone2.kz2_assets.level import (
-    EntityPlaceHolder,
     CoreScript,
+    EntityPlaceHolder,
     StaticMeshInstance,
 )
 from io_scene_killzone2.kz2_assets.level_catalog import (

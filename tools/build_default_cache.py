@@ -21,11 +21,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from io_scene_killzone2.kz2_assets.asset_catalog import (  # noqa: E402
+from io_scene_killzone2.kz2_assets.asset_catalog import (
     EntityAssetCatalog,
     scan_entity_asset_catalog,
 )
-from io_scene_killzone2.kz2_assets.resource_index import (  # noqa: E402
+from io_scene_killzone2.kz2_assets.resource_index import (
     RESOURCE_INDEX_VERSION,
 )
 

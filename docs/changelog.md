@@ -3,7 +3,7 @@
 This file records user-visible extension changes and significant validation
 results.
 
-## Unreleased
+## 0.5.15 - 2026-12-29
 
 ### Added
 
@@ -68,9 +68,9 @@ results.
 ### Performance
 
 - Complete maps import much faster and with less memory. `mp_level_05` takes
-  about 20 seconds. The previous version did not finish it within 280 seconds
-  and had created 79 million vertices by then. The largest map, Tharsis
-  Refinery, takes about 4 minutes.
+  about 20 seconds. The development build before these changes did not finish
+  it within 280 seconds and had created 79 million vertices by then. The
+  largest map, Tharsis Refinery, takes about 4 minutes.
 - Meshes contain only the vertices that their triangles use, instead of the
   complete vertex array that optimized chunks share.
 - Static placements that differ only in their lightmap rectangle share one

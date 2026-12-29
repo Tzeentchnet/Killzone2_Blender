@@ -35,7 +35,6 @@ from .kz2_assets.textures import decode_texture_surface
 from .material_graph import KZ2_VERTEX_COLOR_ATTRIBUTE, MaterialGraph
 from .new_sun_sky import SKY_SAMPLERS, build_new_sun_sky
 
-
 LIGHTMAP_SCALE_PROPERTY = "kz2_lightmap_scale"
 LIGHTMAP_OFFSET_PROPERTY = "kz2_lightmap_offset"
 

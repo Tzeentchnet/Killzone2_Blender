@@ -23,7 +23,6 @@ from .model import (
 )
 from .shader_analysis import SPECULAR_POWER_EXPONENT
 
-
 _State = TypeVar("_State", bound=IntEnum)
 
 #: Shader whose eight blended layers need a hand-built Blender graph.
