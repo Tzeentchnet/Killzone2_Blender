@@ -15,7 +15,7 @@ with `PSAR` produces an explicit error asking for a decrypted image.
 
 ## Bundled retail cache
 
-The extension bundles a catalog of the supported retail archive's 7,241
+The extension bundles a catalog of the supported retail archive's 7,403
 importable entities and 18 levels, plus a SQLite dependency lookup index. It
 validates both against a SHA-256 fingerprint of the exact PSARC header, TOC
 records, and block-length table. Because the fingerprint covers the logical

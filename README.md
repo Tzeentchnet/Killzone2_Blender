@@ -28,19 +28,18 @@ explicitly distinguish validated behavior from guesses and unknown fields.
 | Packed KZ2 `EA02` rotation, translation, and scale tracks | Supported |
 | Blender Actions with native clip timing | Supported for CORE and compatible cached entities |
 | Retail 2D texture formats (`RGBA8`, DXT1/3/5, RGBA16F) | Supported |
-| Local render-effect graphs and profile-driven preview materials | Supported |
+| Preview materials measured from the compiled shaders: color, emission, opacity, cutouts, normals, specular | Supported; estimated previews are labeled |
+| Blend modes, backface culling, and pixel discard | Supported |
 | Named sampler nodes, source color spaces, and 64x1 ramps | Supported |
-| Exact HGH/ISA tank normal, packed material, and track color previews | Supported |
-| Exact conventional vehicle normals, packed material, and layered color previews | Supported for ten audited retail vehicle roots |
-| HGH Fighter packed material, vertex prelighting, and staged destruction debris | Supported for the audited landing-bay fighter |
-| Exact character color, alpha, normal, and retained non-color roles | Supported for 109 shaders across 33 audited character roots |
+| Staged destruction debris of the HGH Fighter | Supported |
 | Packed YUV lightmap reconstruction with separate sun occlusion | Supported |
 | Local object references | Supported |
 | PSARC catalog/extraction library | Supported in the pure-Python API |
-| All 44 retail level direct serializers | Supported with exact framing |
+| All 52 retail direct serializers | Supported with exact framing |
 | Recursive big-endian Lua 5.1 `GameScript` structure | Supported, never executed |
 | Static map placements and parent transforms | Supported |
 | Entity placeholder props and destructible model parts | Supported |
+| Placed omni, spot, and sun lights | Supported; brightness is approximate |
 | Derived entity resources, recursive child models, and animated helper attachments | Supported for the validated retail profile |
 | Model-proxy targets and controller parameter mappings | Supported as entity metadata |
 | Bundled retail entity catalog, persistent source selection, and sidebar import | Supported |
@@ -54,7 +53,7 @@ explicitly distinguish validated behavior from guesses and unknown fields.
 | Exact-ID external textures, buffers, effects, and shaders | Supported with a source PSARC |
 | Cubemap parsing and face/mip preservation | Supported in the pure-Python API |
 | Cubemap conversion to Blender environments | Not yet mapped |
-| Gameplay entities, collision, particles, lights, zones, and AI records | Parsed as typed metadata; not all have Blender adapters |
+| Gameplay entities, collision, particles, zones, and AI records | Parsed as typed metadata; not all have Blender adapters |
 | Scalar/user animation channels | Parsed and reported, not mapped |
 
 ## Install
@@ -120,15 +119,15 @@ and includes dedicated skybox COREs such as the Corinth River/The New Sun and
 The Cruiser skies.
 
 Level imports include supported direct `StaticMeshInstance` environment
-placements and mesh-backed `EntityPlaceHolder` props. Materials and textures,
-entity props, skybox geometry, UV flipping, and scale can be controlled in the
-sidebar. Gameplay scripts are never executed, and parsed collision, lights,
-particles, zones, audio, and AI metadata do not yet all have Blender object
-adapters. Entity props use shared collection templates during level imports,
+placements, mesh-backed `EntityPlaceHolder` props, and placed lights.
+Materials and textures, entity props, lights, skybox geometry, UV flipping,
+and scale can be controlled in the sidebar. Gameplay scripts are never
+executed, and parsed collision, particles, zones, audio, and AI metadata do
+not yet all have Blender object adapters. Entity props use shared collection templates during level imports,
 so repeated placements keep independent transforms and source metadata without
-duplicating the full Blender object hierarchy. Identical static-placement
-material overrides also share one material datablock across map sections while
-retaining object-linked attribution for each placement. A repeated
+duplicating the full Blender object hierarchy. Static placements that differ
+only in their lightmap rectangle share one material, because the rectangle is
+stored on the object. A repeated
 `StaticMeshInstance` with identical geometry, wrapper transforms, visibility,
 and resolved override materials is promoted to a shared collection template
 when its second placement is encountered; unique environment pieces remain
@@ -156,13 +155,19 @@ compact source map/section label so map-local variants remain distinguishable.
 
 
 Complete levels can contain hundreds of megabytes of optimized CORE data and
-thousands of placements, so an entire-map import can take several minutes.
-Import one section first when validating settings. The importer opens the
-PSARC once, reuses the persistent SQLite dependency resolver and mesh-template
+thousands of placements. A multiplayer map takes about half a minute and a
+campaign map takes a few minutes. Import one section first when validating
+settings. The importer opens the PSARC once, reuses the persistent SQLite dependency resolver and mesh-template
 caches, imports each physical CORE only once even when multiple sections
 reference it, and uses Blender 5.2's bundled NumPy for bulk mesh and corner
 attribute creation. Optional preview textures that cannot be parsed are
-reported as warnings without discarding valid map geometry.
+reported as warnings without discarding valid map geometry. If an import has
+more than ten warnings, all of them are listed in the text block
+`KZ2 Import Report`.
+
+A map can contain hundreds of lights. EEVEE and the viewport limit how many of
+them cast shadows at the same time, and Blender then reports a full shadow
+buffer. Disable **Level Lights** or hide some lights if you need to avoid it.
 
 
 ### Cached entity animations
@@ -208,37 +213,25 @@ and `10303`; their `_P00` and `_P01` suffixes identify material primitives,
 not damaged states. Explicit destructibility attachments are matched
 case-insensitively, so source `Body` parts follow the actual `body` joint.
 
-Exact profiles for both tanks connect their proven base normal maps and
-packed specular-power/intensity channels. The track shaders also multiply
-their base color by the secondary `UV0` color layer. Chassis detail-normal
-maps are identified and labeled but remain unconnected until their
-vehicle-specific composition is reproduced exactly; overheat ramps and
-emission layers are likewise preserved without a speculative preview.
+### Materials
 
-The same compiled-shader audit now covers representative HGH Dropship, ISA
-Intruder, HGH/ISA AAPC, ISA Buggy, ISA Exoskeleton, HGH ATAC, and HGH/ISA
-Cruiser materials. Exact profiles connect conventional tangent normals,
-proven secondary-color multiplication, and direct packed
-specular-power/intensity paths. Detail normals, IBL inputs, response ramps,
-and packed channels with mask or response arithmetic remain labeled
-Non-Color nodes rather than receiving a misleading generic connection.
+Preview materials are not taken from a list of known shaders. The importer
+runs the compiled PS3 shader of every material for a set of test inputs and
+measures which texture channels drive color, emission, opacity, normal, and
+specular response, and with which UV coordinates. The material property
+`kz2_preview_status` is `measured` when the preview matches the shader,
+`approximate` when a part is only the closest simple model, and `assumed` when
+the shader could not be evaluated. See
+[Geometry, textures, and materials](docs/geometry-materials.md#measured-shaders)
+for the method and its limits.
 
-`HGH_Fighter [1945]` adds exact skinned and static component profiles. Both
-decode `inSampler1.G * 24.5` as specular power and blue as specular
-intensity; the intact fighter also adds source `KZ2Color.rgb²` through
-Principled emission. Its left wing, nose, and right wing are staged in a
-hidden destruction-debris collection at their decoded create-action
-transforms. The nested probability graph and MG turret model-proxy mappings
-are preserved as metadata. Runtime detachment, physics, timelines, and
-scripted flight paths are not executed.
+`HGH_Fighter [1945]` stages its left wing, nose, and right wing in a hidden
+destruction-debris collection at their decoded create-action transforms. The
+nested probability graph and MG turret model-proxy mappings are preserved as
+metadata. Runtime detachment, physics, timelines, and scripted flight paths
+are not executed.
 
-The character audit covers 109 exact shaders used by 33 representative HGH
-and ISA character resources. Conventional character normals, hair normals,
-base colors, and proven alpha-test inputs receive preview connections.
-Detail/wrinkle normals, skin masks and response ramps, packed material data,
-IBL inputs, and DXT5nm-style A/G or XY packed normals are labeled and forced
-to Non-Color where appropriate, but remain disconnected when their complete
-shader arithmetic or channel reconstruction has not been reproduced.
+### Playing animations
 
 ![Playback of an imported full-body EA02 animation in Blender](docs/images/Blender_KZ2_full_body_animation.gif)
 
@@ -339,14 +332,34 @@ assets. The command exits nonzero if a CORE cannot be framed or a registered
 decoder rejects an object. Use `--structure-only` for a faster framing pass,
 or omit the positional path after setting `KZ2_PSARC`.
 
+### Rebuilding the bundled catalog
+
+The extension ships a catalog of all retail entities and maps and a resource
+index. Rebuild both after a change to the CORE framing, the entity decoder, or
+a cache version:
+
+```powershell
+python .\tools\build_default_cache.py "E:\path\to\data_ps3.psarc"
+```
+
+The tool accepts a decrypted retail ISO as well. The result holds names,
+object IDs, and positions, but no game assets and no local paths.
+
+## Credits
+
+The meaning of the deferred G-buffer outputs was found in the notes of the
+[K2XPC](https://github.com/dodoflump/K2XPC) project and then confirmed with
+retail shaders. No K2XPC code is included.
+
 ## Known limitations
 
 - Only the `BCUS98116 01.01` / `RTTIBin<1.58>` profile is accepted.
-- All 44 confirmed retail level direct classes are framed and retained.
-  Static render placements and mesh-backed entity props create visual
-  Blender objects. Collision, particles, lights, portals, zones, cameras,
-  scripts, and AI/navigation records remain typed metadata for later
-  adapters.
+- All 52 confirmed retail direct classes are framed and retained. Static
+  render placements, mesh-backed entity props, and lights create Blender
+  objects. Collision, particles, portals, zones, cameras, scripts, and
+  AI/navigation records remain typed metadata for later adapters.
+- Blender lights fall off differently from the game's lights. The imported
+  power matches at one distance, and projector textures are not reproduced.
 - Entity/model render links and state-based destructibility model parts are
   decoded. The audited HGH Fighter additionally stages its create/multi/
   probability-action debris graph and records model-proxy mappings. The full
@@ -357,18 +370,11 @@ or omit the positional path after setting `KZ2_PSARC`.
   initially hides non-primary variants because the exact runtime LOD
   comparison, equality behavior, distance origin, and distance unit remain
   unproven.
-- Render-effect graphs are preserved, but compiled PS3 shaders are not
-  generally translated into equivalent Blender shaders. Proven profiles
-  select representative base color and opacity inputs; identified vehicle
-  and character profiles additionally connect conventional normals and
-  selected layered-color or direct packed-specular paths; the audited New
-  Sun sky profiles reproduce their vertex-color, alpha, and eight-texture
-  layered composition; and static packed lightmaps are reconstructed.
-  Unprofiled normal signs and packed channels, packed A/G or XY normal
-  reconstruction, detail-normal composition, response-ramp coordinates,
-  unprofiled emissive effects, IBL paths, and mask-modulated packed
-  arithmetic remain unconnected until their exact shader behavior is
-  validated.
+- Compiled PS3 shaders are measured and not translated line by line. Texture
+  blends that are not products are approximated, view-dependent and animated
+  terms show one neutral state, and light-probe and reflection terms are left
+  out. Layered decals show their color but do not change the normal of the
+  surface below.
 - Cubemap faces and mips are parsed but are not yet converted from the
   game's Y-up face basis to Blender environment images.
 - Blend targets, collision shapes, render probes, and gameplay-specific

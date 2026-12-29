@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Final, NamedTuple, Protocol
 
 from .binary import BinaryReader
 from .core import (
@@ -26,6 +27,12 @@ from .resource_index import (
 )
 
 _LOG = logging.getLogger(__name__)
+_SHARED_SECTION: Final = "section_shared"
+_LEVEL_LUMP: Final = re.compile(
+    r"(?:^|\.)levels\.(?P<mode>single_player|multi_player)\.(?P<level>[^.]+)\."
+    r"(?:(?P<section>section_[^.]+)\.)?(?P<base>baselumps\.)?"
+)
+_ASSET_LUMP: Final = re.compile(r"(?:^|\.)assets_description\.(?P<asset>[^.]+)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +72,25 @@ class _ObjectMetadata:
 class _CoreMetadata:
     objects: tuple[_ObjectMetadata, ...]
     strings: frozenset[str]
+
+
+class _LumpScope(NamedTuple):
+    """Where the file name of a lump places it in the game."""
+
+    mode: str = ""
+    level: str = ""
+    section: str = ""
+    is_base_lump: bool = False
+    #: Asset name of a lump that belongs to no level.
+    asset: str = ""
+
+    @property
+    def foreign_default(self) -> tuple[str, ...]:
+        """Default asset lumps that only the other game mode loads."""
+        return {
+            "single_player": ("defaultmp",),
+            "multi_player": ("defaultsp",),
+        }.get(self.mode, ())
 
 
 class PsarcResourceResolver:
@@ -500,24 +526,23 @@ def _select_named_definitions(
     *,
     source_path: str | None,
 ) -> tuple[_Definition, ...]:
-    source_scope = _level_scope(source_path)
-    if source_scope is not None:
-        same_level = tuple(
-            definition
-            for definition in definitions
-            if _level_scope(definition.entry.path) == source_scope
-        )
-        if same_level:
-            return same_level
+    """Keep the definitions most likely to be loaded with ``source_path``.
 
-    shared_base = tuple(
-        definition
+    Optimized lumps repeat shared entities under new object IDs, so one class
+    and name can have many definitions.
+    """
+
+    source = _lump_scope(source_path)
+    distances = [
+        _lump_distance(source, _lump_scope(definition.entry.path))
         for definition in definitions
-        if _is_shared_base_lump(definition.entry.path)
+    ]
+    closest = min(distances, default=0)
+    return tuple(
+        definition
+        for definition, distance in zip(definitions, distances, strict=True)
+        if distance == closest
     )
-    if shared_base:
-        return shared_base
-    return definitions
 
 
 def _definition_identity(
@@ -528,30 +553,33 @@ def _definition_identity(
     return definition.entry.physical_key, definition.object_index
 
 
-def _level_scope(path: str | None) -> str | None:
-    if not path:
-        return None
-    normalized = path.replace("\\", "/").casefold()
-    for marker, separator in (
-        ("levels.single_player.", "."),
-        ("levels/single_player/", "/"),
-    ):
-        marker_index = normalized.find(marker)
-        if marker_index < 0:
-            continue
-        remainder = normalized[marker_index + len(marker) :]
-        return remainder.split(separator, 1)[0]
-    return None
+def _lump_distance(source: _LumpScope, candidate: _LumpScope) -> int:
+    """Rank a lump by how certainly the game loads it together with another."""
+
+    if source.level and candidate[:2] == source[:2]:
+        if candidate.section == source.section:
+            return 0
+        return 1 if candidate.section == _SHARED_SECTION else 2
+    if candidate.asset.startswith("default"):
+        # One of DefaultSP, DefaultMP, and DefaultShared.
+        return 6 if candidate.asset.startswith(source.foreign_default) else 4
+    if candidate.asset:
+        return 3
+    return 5 if candidate.is_base_lump else 6
 
 
-def _is_shared_base_lump(path: str | None) -> bool:
-    if not path:
-        return False
-    normalized = path.replace("\\", "/").casefold()
-    return (
-        ".section_shared.baselumps." in normalized
-        or "/section_shared/baselumps/" in normalized
-    )
+def _lump_scope(path: str | None) -> _LumpScope:
+    name = (path or "").replace("\\", "/").replace("/", ".").casefold()
+    level = _LEVEL_LUMP.search(name)
+    if level is not None:
+        return _LumpScope(
+            mode=level["mode"],
+            level=level["level"],
+            section=level["section"] or "",
+            is_base_lump=level["base"] is not None,
+        )
+    asset = _ASSET_LUMP.search(name)
+    return _LumpScope(asset=asset["asset"] if asset is not None else "")
 
 
 def _display_id(opaque_id: bytes) -> str:

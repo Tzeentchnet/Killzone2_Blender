@@ -100,6 +100,21 @@ class BlenderPreferencePersistenceTests(unittest.TestCase):
                 )
                 self.assertEqual(1, len(restored.entities))
 
+                # A catalog written by an older release is replaced, while the
+                # configured data source is kept.
+                state_path = root / "user" / operators._PERSISTENT_STATE_FILENAME
+                state_path.write_text(
+                    state_path.read_text(encoding="utf-8").replace(
+                        operators._PERSISTENT_CATALOG_FILENAME,
+                        "asset-catalog-v1.json",
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    (str(source_path.resolve()), None),
+                    operators._load_persistent_state(),
+                )
+
                 operators._assign_preferences(preferences, "", None)
                 operators._restore_persistent_preferences_after_load("")
                 after_load = EntityAssetCatalog.from_json(

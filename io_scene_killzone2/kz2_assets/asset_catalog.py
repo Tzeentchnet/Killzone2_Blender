@@ -28,7 +28,7 @@ from .psarc import Psarc
 from .resolver import read_core_metadata
 from .resource_index import ResourceIndex, ResourceIndexWriter
 
-ENTITY_ASSET_CACHE_VERSION = 5
+ENTITY_ASSET_CACHE_VERSION = 6
 _SUPPORTED_CACHE_VERSIONS = frozenset({ENTITY_ASSET_CACHE_VERSION})
 ENTITY_CATEGORY_ALL = "ALL"
 ENTITY_CATEGORY_MAPS = "MAPS"

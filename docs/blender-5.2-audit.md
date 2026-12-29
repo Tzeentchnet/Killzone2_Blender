@@ -37,6 +37,11 @@ The extension already targets current Blender well:
 
 ## Implemented by this audit
 
+Findings 1 to 17 describe the state at the time of the audit. Later releases
+changed some of the mentioned code again. Recommendations that have been
+implemented since then are marked below and described in the
+[changelog](changelog.md).
+
 | # | Finding | Evidence on 5.2.3 | Change |
 |---|---|---|---|
 | 1 | UV layers were written with one RNA assignment per loop, twice for packed UV0. This dominated mesh build time. | Synthetic 50k-triangle mesh: **1131 ms → 399 ms** (2.8×). Position, normal, and UV fingerprint unchanged. | Read loop vertices once with `foreach_get`. Write each layer with `foreach_set`. |
@@ -89,14 +94,9 @@ retail data first.
 
 ### Medium
 
-5. **Material render settings, once enums are validated.** `blend_mode` could
-   map to `surface_render_method = "BLENDED"` with `use_transparency_overlap`.
-   `cull_mode` could map to `use_backface_culling` and
-   `use_backface_culling_shadow`. `alpha_test_*` could map to a cutout. These
-   are deliberately not implemented because
-   [known-unknowns](known-unknowns.md) lists the render-state enums as
-   unvalidated. Until then, exposing the decoded fields (not only the raw hex)
-   as material properties would help analysis.
+5. **Material render settings.** *Implemented.* The enumerations are known
+   now. Blend mode, cull mode, and pixel discard are mapped as described in
+   [Geometry and materials](geometry-materials.md#render-states).
 6. **Animation UX.** Add a sidebar clip switcher that lists Actions whose
    `kz2_target_armature` matches the active armature. Activating a clip would
    assign the Action and slot and set the scene frame range. Optionally push
@@ -109,8 +109,7 @@ retail data first.
    unhiding objects one by one.
 ### Low
 
-9. Remove `bl_info` from `__init__.py`. Extensions ignore it, and it
-    duplicates the version, so the two can drift.
+9. Remove `bl_info` from `__init__.py`. *Implemented.*
 10. Add CI that installs `bpy==5.2.*` from PyPI, runs
     `tests/test_blender_builders.py`, and runs `blender_ext validate` on the
     built ZIP.
@@ -119,8 +118,8 @@ retail data first.
 12. Add an optional "build asset library" step that marks imported entities
     with `asset_mark()` and `asset_generate_preview()`. The scanned catalog
     would then be browsable and draggable from Blender's Asset Browser.
-14. Write the full warning list to a Text datablock such as
-     `KZ2 Import Report`. Operator reports currently stop after 10 warnings.
+13. Write the full warning list to a Text datablock. *Implemented* as
+    `KZ2 Import Report`.
 
 ## Reproducing the verification
 

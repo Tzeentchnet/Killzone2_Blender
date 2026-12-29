@@ -17,11 +17,10 @@ that are merely framed from interpretations that affect Blender output.
 |---|---|---|
 | PSARC aliases | Entries with the same data offset, uncompressed size, and first block index are treated as one physical payload with logical aliases | Structurally reliable for the supported archive; no explicit alias flag has been identified |
 | Level discovery | Fixed retail manifest path patterns identify campaign and multiplayer roots | Retail-validated catalog policy, not a general level format |
-| External named resources | Prefer same-level definitions, then shared base lumps, then a globally unique definition | Import policy; no serialized priority field is known |
-| Four-component `UV0` | `.xy` is treated as lightmap UV and `.zw` as pre-flipped diffuse UV | Retail-validated for traced optimized level shaders; may be shader/profile dependent |
-| Unknown material profile | An sRGB `inSampler0` may become preview base color | Deliberate guess, labeled `srgb_heuristic` in Blender |
-| Exact-profile data color space | Proven normal, detail-normal, packed-material, mask, response, IBL, and packed-normal samplers use a separate Non-Color image view when their generic texture metadata says sRGB | Exact compiled-shader role overrides generic resource metadata; the original sRGB view remains available for color use |
-| State-based destructibility | Three byte layouts are tried and ranked using allocation-derived part counts and valid part-state references | Deliberate heuristic; raw bytes are retained when no candidate is credible |
+| External named resources | Prefer the same section, then the level's shared lumps, the level, the entity's own asset lump, and the default assets of the game mode | Import policy modeled on how lumps are loaded; no serialized priority field is known |
+| Materials | The compiled shader is evaluated for probe inputs and fitted with a simple model, which is checked against random inputs | A `measured` preview matches the shader within that model; `approximate` and `assumed` previews are labeled in Blender |
+| Normal-map color space | A texture that a shader uses as a normal map is loaded as Non-Color even when its metadata says sRGB | The measured role overrides generic resource metadata |
+| Light power | The Blender power equals the game's attenuation at one distance | Approximation; see [Levels and entities](levels-entities.md#omnilight-spotlight-and-sunlight) |
 | Staged entity creation | Acyclic local probability/multi trees with create-entity leaves become hidden inspectable debris collections | Retail-validated for `HGH_Fighter`; this is not gameplay execution |
 | LOD display | Source order/distances are preserved, but non-primary variants begin hidden | Safe preview policy because runtime comparison and units are unknown |
 | Animation binding | Bone-map names/order and direct Edge joint order must match armature metadata | Validated compatibility rule; full bone-map semantics are incomplete |
@@ -44,9 +43,6 @@ that are merely framed from interpretations that affect Blender output.
 - The five values in each allocation record and the roles of the four
   allocation-list locations.
 - The scalar between string banks and the second global allocation list.
-- Negative object-local allocation-list count encodings encountered late in
-  the shared character and default multiplayer COREs. Their framing is not
-  guessed; external resolution through those files currently fails closed.
 - The byte after a resource name in `ResourcePrefix`.
 - Top-level trailing bytes.
 
@@ -56,9 +52,7 @@ that are merely framed from interpretations that affect Blender output.
 - Eight index-array header bytes.
 - Primitive flags, spatial-tree payload semantics, and rendering-primitive
   raw bytes.
-- Twenty-nine common mesh-prefix bytes.
-- Nineteen static-mesh tail bytes after `LocalTranslateScale`.
-- The 19-byte skinned-mesh field.
+- The individual cull flags in the common mesh prefix.
 - Skin-info type 0 versus type 1 runtime meaning.
 - Exact LOD distance origin, unit, comparison, and equality rule.
 - Switch-mesh selection behavior and the
@@ -69,30 +63,27 @@ that are merely framed from interpretations that affect Blender output.
 - Cubemap face names, orientation, and conversion to Blender's environment
   convention.
 - Pixel-format codes not in the six decoded retail profiles.
-- Complete numeric enums for render states and sampler-state nibbles.
+- Complete numeric enums for the sampler-state nibbles.
 - General semantics for shader-variable types outside the float-like types
   currently exposed.
-- Compiled `SHO` instruction semantics outside targeted shader research.
-- Normal signs and packed material channels outside the exact shader
-  profiles, plus response-ramp coordinates, emissive effects, IBL, and
-  detail-normal composition. Exact profiles now cover conventional paths in
-  the audited HGH dropship, ISA Intruder, HGH/ISA AAPC, ISA buggy, ISA
-  exoskeleton, HGH ATAC, HGH fighter, HGH/ISA cruiser, and HGH/ISA tank
-  materials. The fighter's exact skinned profile also reproduces its squared
-  vertex-RGB prelighting.
-  They also cover all 109 shader identities in the representative
-  33-character audit. Response- or mask-modulated packed paths, skin
-  response data, and A/G or XY packed-normal reconstruction remain labeled
-  but unconnected.
+- The light-probe and reflection terms of material shaders, and the lighting
+  response of skin, hair, and cloth beyond specular intensity and power.
+- Texture blends that are not products, view-dependent ramps, and animated
+  texture placement. Their previews are marked `approximate` or show one
+  neutral state.
+- How the second technique of a layered decal combines its normal map with the
+  surface below. Only the color technique is imported.
 
 ### Levels and entities
 
 - Member semantics for the many fixed-size direct-object `fields` groups.
-- Collision, physics, light, audio, particle, zone, camera, portal, and
+- Collision, physics, audio, particle, zone, camera, portal, and
   AI/navigation units and enums.
+- The gamma of light colors, the falloff-type names, and light-shaft and
+  corona rendering.
 - `GameScript` wrapper scalars and engine binding behavior.
-- The 90/91/103-byte destructibility headers, 86/87-byte per-part prefixes,
-  two-byte suffixes, and the inferred 144-byte allocation unit.
+- The destructibility constraints, animations, and death timeline after the
+  part array.
 - `AlignToWorld` behavior for attachment movers.
 - The retained two-byte action headers, the 19-byte model-proxy header, and
   runtime semantics beyond the decoded references, matrices, mappings, and
@@ -129,9 +120,6 @@ produce the corresponding result:
 - PSARC versions other than `0x00010003` or compression tags other than
   `zlib`;
 - an unregistered zero-sized direct serializer;
-- state-based destructibility payloads for which none of the three supported
-  layouts is credible; the intact render graph can still import, but
-  additional damage-state meshes are skipped with a warning;
 - 32-bit or non-triangle-list index buffers;
 - texture types other than 2D and cubemap;
 - texture pixel formats outside RGBA8, reversed RGBA8, DXT1/3/5, and RGBA16F;
@@ -151,13 +139,14 @@ being framed.
 
 - A Principled BSDF preview is not evidence of the original deferred shader's
   complete arithmetic.
-- A connected `inSampler0` on an unmatched shader is not proof that sampler 0
-  is albedo.
+- A connected texture in an `approximate` or `assumed` material is not proof
+  that the texture is the albedo.
 - Hidden secondary LODs do not prove the runtime selects the first part.
 - A diagnostic empty does not prove an entity has no renderable data; it may
   indicate unresolved or ambiguous dependencies.
-- Missing collision, lights, particles, audio, or AI objects in Blender do
-  not mean those records were absent from the CORE.
+- Missing collision, particle, audio, or AI objects in Blender do not mean
+  those records were absent from the CORE.
+- The brightness of an imported light is not a measurement of the original.
 - An imported absolute Action does not prove the source clip was non-additive.
 
 ## How to improve confidence

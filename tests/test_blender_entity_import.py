@@ -25,315 +25,66 @@ class BlenderEntityImportTests(unittest.TestCase):
     def tearDown(self) -> None:
         bpy.ops.wm.read_factory_settings(use_empty=True)
 
-    def assert_tank_material_profiles(
+    def assert_measured_materials(
         self,
-        expected: dict[
-            str,
-            tuple[str, str | None, str | None, str, str | None],
-        ],
+        expected: dict[str, tuple[str, str]],
+        *,
+        complete: bool = True,
+        materials=None,
     ) -> None:
+        """Compare colour and normal samplers, strongest first, per shader.
+
+        ``complete`` requires that no other shader was imported.
+        """
+
         materials_by_shader: dict[str, list] = {}
-        for material in bpy.data.materials:
+        for material in bpy.data.materials if materials is None else materials:
             shader_id = material.get("kz2_shader_object_id")
-            if shader_id in expected:
+            if shader_id is not None:
                 materials_by_shader.setdefault(shader_id, []).append(material)
-
-        self.assertEqual(set(expected), set(materials_by_shader))
-        for shader_id, materials in materials_by_shader.items():
-            (
-                profile_id,
-                normal_sampler,
-                detail_normal_sampler,
-                material_sampler,
-                secondary_base_color_sampler,
-            ) = expected[shader_id]
-            for material in materials:
-                with self.subTest(
-                    material=material.name,
-                    shader_id=shader_id,
-                ):
+        observed = set(materials_by_shader)
+        self.assertEqual(
+            set(expected),
+            observed if complete else observed & set(expected),
+        )
+        for shader_id, (colors, normals) in expected.items():
+            for material in materials_by_shader[shader_id]:
+                with self.subTest(material=material.name, shader_id=shader_id):
+                    self.assertEqual(colors, material["kz2_color_samplers"])
                     self.assertEqual(
-                        profile_id,
-                        material["kz2_profile_id"],
+                        normals,
+                        material.get("kz2_normal_samplers", ""),
                     )
-                    nodes = material.node_tree.nodes
-                    principled = next(
-                        node
-                        for node in nodes
-                        if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                    )
-                    self.assertTrue(
-                        principled.inputs["Roughness"].is_linked
-                    )
-                    self.assertEqual(
-                        "KZ2_Roughness",
-                        principled.inputs["Roughness"]
-                        .links[0]
-                        .from_node.name,
-                    )
-                    material_texture = (
-                        nodes["KZ2_MaterialChannels"]
-                        .inputs["Color"]
-                        .links[0]
-                        .from_node
-                    )
-                    self.assertEqual(
-                        material_sampler,
-                        material_texture["kz2_sampler"],
-                    )
-                    self.assertEqual(
-                        "Non-Color",
-                        material_texture.image.colorspace_settings.name,
-                    )
-                    if normal_sampler is not None:
-                        self.assertTrue(
-                            principled.inputs["Normal"].is_linked
-                        )
-                        normal_texture = (
-                            nodes["KZ2_NormalChannels"]
-                            .inputs["Color"]
-                            .links[0]
-                            .from_node
-                        )
-                        self.assertEqual(
-                            normal_sampler,
-                            normal_texture["kz2_sampler"],
-                        )
-                        self.assertEqual(
-                            "Non-Color",
-                            normal_texture.image.colorspace_settings.name,
-                        )
-                    if detail_normal_sampler is not None:
-                        detail_texture = next(
-                            node
-                            for node in nodes
-                            if node.get("kz2_sampler")
-                            == detail_normal_sampler
-                        )
-                        self.assertEqual(
-                            "detail normal",
-                            detail_texture["kz2_profile_role"],
-                        )
-                        self.assertFalse(
-                            detail_texture.outputs["Color"].is_linked
-                        )
-                        self.assertEqual(
-                            "retained unconnected",
-                            material["kz2_preview_detail_normal"],
-                        )
-                    if secondary_base_color_sampler is not None:
-                        base_color_mix = nodes[
-                            "KZ2_BaseColorMultiply"
-                        ]
-                        self.assertEqual(
-                            "MULTIPLY",
-                            base_color_mix.blend_type,
-                        )
-                        self.assertEqual(
-                            base_color_mix,
-                            principled.inputs["Base Color"]
-                            .links[0]
-                            .from_node,
-                        )
-                        secondary_texture = (
-                            base_color_mix.inputs["Color2"]
-                            .links[0]
-                            .from_node
-                        )
-                        self.assertEqual(
-                            secondary_base_color_sampler,
-                            secondary_texture["kz2_sampler"],
-                        )
-                        secondary_uv = (
-                            secondary_texture.inputs["Vector"]
-                            .links[0]
-                            .from_node
-                        )
-                        self.assertEqual("UV0", secondary_uv.uv_map)
+                    self.assert_surface(material, normals)
 
-    def assert_vehicle_material_profiles(
-        self,
-        expected: dict[str, str | None],
-    ) -> None:
-        materials_by_shader: dict[str, list] = {}
-        for material in bpy.data.materials:
-            shader_id = material.get("kz2_shader_object_id")
-            if isinstance(shader_id, str):
-                materials_by_shader.setdefault(shader_id, []).append(
-                    material
-                )
+    def assert_surface(self, material, normals: str) -> None:
+        self.assertIn(
+            material["kz2_preview_status"],
+            ("measured", "approximate"),
+        )
+        nodes = material.node_tree.nodes
+        surface = nodes["KZ2_Surface"]
+        self.assertEqual(bool(normals), surface.inputs["Normal"].is_linked)
+        if not normals:
+            return
+        normal_map = surface.inputs["Normal"].links[0].from_node
+        self.assertEqual("KZ2_NormalMap", normal_map.name)
+        self.assertEqual("TANGENT", normal_map.space)
+        self.assertEqual("DiffuseUV", normal_map.uv_map)
+        for sampler in normals.split(", "):
+            texture = next(
+                node for node in nodes if node.get("kz2_sampler") == sampler
+            )
+            self.assertEqual(
+                "Non-Color",
+                texture.image.colorspace_settings.name,
+            )
+            slope = nodes[f"KZ2_NormalSlope_{sampler}"]
+            # The mesh stores 1 - v, which turns the bitangent around.
+            self.assertGreater(slope.inputs["X Strength"].default_value, 0.0)
+            self.assertLess(slope.inputs["Y Strength"].default_value, 0.0)
 
-        self.assertEqual(set(expected), set(materials_by_shader))
-        for shader_id, materials in materials_by_shader.items():
-            profile_id = expected[shader_id]
-            for material in materials:
-                with self.subTest(
-                    material=material.name,
-                    shader_id=shader_id,
-                ):
-                    self.assertEqual(
-                        profile_id,
-                        material.get("kz2_profile_id"),
-                    )
-                    if profile_id is None:
-                        continue
-
-                    nodes = material.node_tree.nodes
-                    principled = next(
-                        node
-                        for node in nodes
-                        if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                    )
-                    secondary_sampler = material.get(
-                        "kz2_profile_secondary_base_color_sampler"
-                    )
-                    if secondary_sampler is not None:
-                        self.assertEqual(
-                            "multiply",
-                            material[
-                                "kz2_preview_base_color_combine"
-                            ],
-                        )
-                        self.assertEqual(
-                            "KZ2_BaseColorMultiply",
-                            principled.inputs["Base Color"]
-                            .links[0]
-                            .from_node.name,
-                        )
-
-                    normal_sampler = material.get(
-                        "kz2_profile_normal_sampler"
-                    )
-                    if normal_sampler is not None:
-                        normal_node = next(
-                            node
-                            for node in nodes
-                            if node.get("kz2_sampler")
-                            == normal_sampler
-                        )
-                        self.assertEqual(
-                            "Non-Color",
-                            normal_node.image.colorspace_settings.name,
-                        )
-                        if normal_node.image["kz2_color_space"] == 1:
-                            self.assertEqual(
-                                "shader_profile",
-                                normal_node.image[
-                                    "kz2_color_space_override"
-                                ],
-                            )
-                        self.assertEqual(
-                            "KZ2_NormalMap",
-                            principled.inputs["Normal"]
-                            .links[0]
-                            .from_node.name,
-                        )
-                        self.assertFalse(
-                            material["kz2_profile_normal_y_flip"]
-                        )
-                        self.assertTrue(
-                            material["kz2_preview_normal_y_flip"]
-                        )
-
-                    detail_sampler = material.get(
-                        "kz2_profile_detail_normal_sampler"
-                    )
-                    if detail_sampler is not None:
-                        detail_node = next(
-                            node
-                            for node in nodes
-                            if node.get("kz2_sampler")
-                            == detail_sampler
-                        )
-                        self.assertIn(
-                            "detail normal",
-                            detail_node["kz2_profile_role"],
-                        )
-                        self.assertEqual(
-                            "Non-Color",
-                            detail_node.image.colorspace_settings.name,
-                        )
-                        if detail_node.image["kz2_color_space"] == 1:
-                            self.assertEqual(
-                                "shader_profile",
-                                detail_node.image[
-                                    "kz2_color_space_override"
-                                ],
-                            )
-                        self.assertFalse(
-                            any(
-                                output.is_linked
-                                for output in detail_node.outputs
-                            )
-                        )
-                        self.assertEqual(
-                            "retained unconnected",
-                            material["kz2_preview_detail_normal"],
-                        )
-
-                    material_sampler = material.get(
-                        "kz2_profile_material_sampler"
-                    )
-                    if material_sampler is not None:
-                        material_node = next(
-                            node
-                            for node in nodes
-                            if node.get("kz2_sampler")
-                            == material_sampler
-                        )
-                        self.assertIn(
-                            "packed material",
-                            material_node["kz2_profile_role"],
-                        )
-                        self.assertEqual(
-                            "Non-Color",
-                            material_node.image.colorspace_settings.name,
-                        )
-                        if material_node.image["kz2_color_space"] == 1:
-                            self.assertEqual(
-                                "shader_profile",
-                                material_node.image[
-                                    "kz2_color_space_override"
-                                ],
-                            )
-                        if (
-                            "kz2_profile_specular_power_channel"
-                            in material
-                        ):
-                            self.assertTrue(
-                                principled.inputs["Roughness"].is_linked
-                            )
-                            self.assertTrue(
-                                principled.inputs[
-                                    "Specular IOR Level"
-                                ].is_linked
-                            )
-                        else:
-                            self.assertFalse(
-                                principled.inputs["Roughness"].is_linked
-                            )
-                            self.assertFalse(
-                                principled.inputs[
-                                    "Specular IOR Level"
-                                ].is_linked
-                            )
-
-                    reflection_sampler = material.get(
-                        "kz2_profile_reflection_sampler"
-                    )
-                    if reflection_sampler is not None:
-                        reflection_node = next(
-                            node
-                            for node in nodes
-                            if node.get("kz2_sampler")
-                            == reflection_sampler
-                        )
-                        self.assertIn(
-                            "IBL lookup",
-                            reflection_node["kz2_profile_role"],
-                        )
-
-    def test_dropship_imports_attached_turrets_and_profiled_material(
+    def test_dropship_imports_attached_turrets_and_materials(
         self,
     ) -> None:
         from io_scene_killzone2.import_scene import (
@@ -537,94 +288,50 @@ class BlenderEntityImportTests(unittest.TestCase):
                 break
         self.assertTrue(turret_moved)
 
-        material = bpy.data.materials["KZ2_050b36ec20ad_T00"]
-        self.assertEqual(
-            "hgh_dropship_deferred",
-            material["kz2_profile_id"],
-        )
-        nodes = material.node_tree.nodes
-        principled = next(
-            node
-            for node in nodes
-            if node.bl_idname == "ShaderNodeBsdfPrincipled"
-        )
-        self.assertTrue(principled.inputs["Roughness"].is_linked)
-        self.assertEqual(
-            "KZ2_Roughness",
-            principled.inputs["Roughness"].links[0].from_node.name,
-        )
-        reflection = next(
-            node
-            for node in material.node_tree.nodes
-            if node.get("kz2_sampler") == "inSampler2"
-        )
-        self.assertEqual(
-            "Non-Color",
-            reflection.image.colorspace_settings.name,
-        )
-        self.assertTrue(
-            principled.inputs["Specular IOR Level"].is_linked
-        )
-        self.assertEqual(
-            "KZ2_MaterialChannels",
-            principled.inputs["Specular IOR Level"]
-            .links[0]
-            .from_node.name,
-        )
-        self.assertEqual(
-            "Blue",
-            principled.inputs["Specular IOR Level"]
-            .links[0]
-            .from_socket.name,
-        )
-        self.assertFalse(material["kz2_profile_normal_y_flip"])
-        self.assertTrue(material["kz2_preview_normal_y_flip"])
-        self.assertTrue(principled.inputs["Normal"].is_linked)
-        normal_map = principled.inputs["Normal"].links[0].from_node
-        self.assertEqual("KZ2_NormalMap", normal_map.name)
-        self.assertEqual("TANGENT", normal_map.space)
-        self.assertEqual("DiffuseUV", normal_map.uv_map)
-        self.assertEqual(
-            "KZ2_NormalColor",
-            normal_map.inputs["Color"].links[0].from_node.name,
-        )
-        normal_texture = (
-            nodes["KZ2_NormalChannels"]
-            .inputs["Color"]
-            .links[0]
-            .from_node
-        )
-        self.assertEqual("inSampler3", normal_texture["kz2_sampler"])
-        self.assertEqual(
-            "Non-Color",
-            normal_texture.image.colorspace_settings.name,
-        )
-        self.assert_vehicle_material_profiles(
+        self.assert_measured_materials(
             {
                 "c54604143359f6cb1e7766c8fa2a3b38": (
-                    "hgh_dropship_deferred"
+                    "inSampler0",
+                    "inSampler3",
                 ),
                 "0f8732ddf90aacb3a9f3b4c1e63fc752": (
-                    "hgh_dropship_unbumped_deferred"
+                    "inSampler0, vertex color",
+                    "",
                 ),
                 "8c77e857231655920b6e4835ab731d4b": (
-                    "hgh_dropship_deferred"
+                    "inSampler0, vertex color",
+                    "inSampler3",
                 ),
-                "f33af2aa7a87628344572d581f1dda8f": None,
+                "f33af2aa7a87628344572d581f1dda8f": (
+                    "inSampler0, inRampSampler1, vertex color",
+                    "",
+                ),
                 "6b2068005285c8ab951a526590a4d8a4": (
-                    "hgh_dropship_complex_deferred"
+                    "inSampler0, inSampler1",
+                    "inSampler3",
                 ),
                 "ed94308fbe5e1714583b41e9e0e7e3c0": (
-                    "hgh_dropship_deferred_g49"
+                    "inSampler0",
+                    "inSampler3",
                 ),
             }
+        )
+        material = bpy.data.materials["KZ2_050b36ec20ad_T00"]
+        specular = material.node_tree.nodes["KZ2_GBufferSpecular"]
+        gloss = specular.inputs["Gloss"].links[0]
+        self.assertEqual("KZ2_Channels_inSampler1", gloss.from_node.name)
+        self.assertEqual("Red", gloss.from_socket.name)
+        intensity = specular.inputs["Intensity"].links[0].from_node
+        self.assertEqual(
+            "Green",
+            intensity.inputs[0].links[0].from_socket.name,
         )
 
     @unittest.skipUnless(
         os.environ.get("KZ2_EXHAUSTIVE_E2E") == "1",
         "requires KZ2_EXHAUSTIVE_E2E=1",
     )
-    def test_isa_intruder_uses_profiled_diffuse_uv_transform(self) -> None:
+    def test_isa_intruder_layered_materials(self) -> None:
         from io_scene_killzone2.import_scene import (
             ImportOptions,
             import_psarc_entity,
@@ -655,105 +362,52 @@ class BlenderEntityImportTests(unittest.TestCase):
         self.assertEqual(1, result.armatures)
         self.assertEqual(1, result.actions)
         self.assertEqual(3, result.materials)
-        expected_profiles = {
-            "631dc38edec0712bbb2713bb8a048023": (
-                "isa_intruder_detail_deferred"
-            ),
-            "c69e155a3ee8bf78fb69eb313bd02765": (
-                "isa_intruder_detail_deferred"
-            ),
-            "454c34802c8ecfd0f88b37607d5b615b": "isa_intruder_deferred",
-        }
-        materials = {
-            material["kz2_shader_object_id"]: material
-            for material in bpy.data.materials
-            if material.get("kz2_shader_object_id") in expected_profiles
-        }
-        self.assertEqual(expected_profiles.keys(), materials.keys())
-        for shader_object_id, profile_id in expected_profiles.items():
-            with self.subTest(shader_object_id=shader_object_id):
-                material = materials[shader_object_id]
-                self.assertEqual(profile_id, material["kz2_profile_id"])
-                self.assertEqual("proven", material["kz2_profile_status"])
-                self.assertEqual(
-                    "inSampler0",
-                    material["kz2_preview_base_color"],
-                )
-                self.assertEqual(
-                    "shader_profile",
-                    material["kz2_preview_base_color_source"],
-                )
-                self.assertEqual(
-                    "DiffuseUV",
-                    material["kz2_preview_uv_map"],
-                )
-                self.assertTrue(material["kz2_preview_diffuse_v_flip"])
-                principled = next(
-                    node
-                    for node in material.node_tree.nodes
-                    if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                )
-                color_mix = (
-                    principled.inputs["Base Color"]
-                    .links[0]
-                    .from_node
-                )
-                self.assertEqual("KZ2_BaseColorMultiply", color_mix.name)
-                texture = color_mix.inputs["Color1"].links[0].from_node
-                self.assertEqual("inSampler0", texture["kz2_sampler"])
-                mapping = texture.inputs["Vector"].links[0].from_node
-                self.assertEqual("KZ2_DiffuseUVTransform", mapping.name)
-                uv = mapping.inputs["Vector"].links[0].from_node
-                self.assertEqual("DiffuseUV", uv.uv_map)
-                secondary = (
-                    color_mix.inputs["Color2"].links[0].from_node
-                )
-                self.assertEqual(
-                    "inSampler1",
-                    secondary["kz2_sampler"],
-                )
-                secondary_uv = (
-                    secondary.inputs["Vector"].links[0].from_node
-                )
-                self.assertEqual("UV0", secondary_uv.uv_map)
-
-        profiled_meshes = [
-            obj
-            for obj in bpy.data.objects
-            if obj.type == "MESH"
-            and any(
-                material is not None
-                and material.get("kz2_shader_object_id")
-                in expected_profiles
-                for material in obj.data.materials
-            )
-        ]
-        self.assertTrue(profiled_meshes)
-        self.assertTrue(
-            all(
-                {"UV0", "DiffuseUV"}.issubset(obj.data.uv_layers.keys())
-                for obj in profiled_meshes
-            )
-        )
-        self.assert_vehicle_material_profiles(
+        self.assert_measured_materials(
             {
                 "454c34802c8ecfd0f88b37607d5b615b": (
-                    "isa_intruder_deferred"
+                    "inSampler0, inSampler1",
+                    "inSampler3",
                 ),
                 "631dc38edec0712bbb2713bb8a048023": (
-                    "isa_intruder_detail_deferred"
+                    "inSampler0, inSampler1",
+                    "inSampler3, inSampler4",
                 ),
                 "c69e155a3ee8bf78fb69eb313bd02765": (
-                    "isa_intruder_detail_deferred"
+                    "inSampler0, inSampler1",
+                    "inSampler3, inSampler4",
                 ),
             }
         )
+        for material in bpy.data.materials:
+            with self.subTest(material=material.name):
+                layers = {
+                    sampler: next(
+                        node
+                        for node in material.node_tree.nodes
+                        if node.get("kz2_sampler") == sampler
+                    )
+                    .inputs["Vector"]
+                    .links[0]
+                    .from_node.uv_map
+                    for sampler in ("inSampler0", "inSampler1")
+                }
+                self.assertEqual(
+                    {"inSampler0": "DiffuseUV", "inSampler1": "UV0"},
+                    layers,
+                )
+        for obj in bpy.data.objects:
+            # The shadow-only meshes have neither materials nor UVs.
+            if obj.type == "MESH" and obj.data.materials:
+                self.assertLessEqual(
+                    {"UV0", "DiffuseUV"},
+                    set(obj.data.uv_layers.keys()),
+                )
 
     @unittest.skipUnless(
         os.environ.get("KZ2_EXHAUSTIVE_E2E") == "1",
         "requires KZ2_EXHAUSTIVE_E2E=1",
     )
-    def test_retail_vehicle_material_profiles(self) -> None:
+    def test_retail_vehicle_materials(self) -> None:
         from io_scene_killzone2.import_scene import (
             ImportOptions,
             import_psarc_entity,
@@ -770,27 +424,48 @@ class BlenderEntityImportTests(unittest.TestCase):
                 48,
                 {
                     "c1ad2d75a5e9d53144d03f7e7f0cd1f0": (
-                        "hgh_aapc_layered_deferred_r49"
+                        "inSampler0, inSampler1",
+                        "inSampler3, inSampler4",
                     ),
-                    "b0dd8ab243f2fca164a71515eae0d632": None,
-                    "0890fcb06e287f8411043cff206489a5": None,
+                    "b0dd8ab243f2fca164a71515eae0d632": (
+                        "inSampler0, inSampler2",
+                        "inSampler3",
+                    ),
+                    "0890fcb06e287f8411043cff206489a5": (
+                        "inSampler0, inSampler2",
+                        "inSampler3",
+                    ),
                     "b0a8b52eb0560707ecc42dc8c1ec7f88": (
-                        "hgh_tank_compact_deferred"
+                        "inSampler0",
+                        "inSampler2",
                     ),
                     "a58e7b007d4d88e2ddfaa61af86a4ab7": (
-                        "hgh_tank_packed_g49"
+                        "inSampler0",
+                        "",
                     ),
-                    "4e627d3e772982d7744b52997d7652d4": None,
-                    "231c838d776735259ccce8f62ac1c3fd": None,
+                    "4e627d3e772982d7744b52997d7652d4": (
+                        "",
+                        "",
+                    ),
+                    "231c838d776735259ccce8f62ac1c3fd": (
+                        "inSampler0, inSampler1",
+                        "",
+                    ),
                     "5c879214cf2789ce4728d5de9d9cbc16": (
-                        "hgh_tank_packed_r49"
+                        "inSampler0",
+                        "",
                     ),
                     "9a0fa36f2abfa919579d6395db377b27": (
-                        "hgh_aapc_layered_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler3, inSampler4",
                     ),
-                    "621754830acce3e2cc48c3d61013012b": None,
+                    "621754830acce3e2cc48c3d61013012b": (
+                        "inSampler0, inSampler2",
+                        "inSampler3",
+                    ),
                     "c0d90d1ad5eaed9ee58cd8ab7dc82471": (
-                        "hgh_aapc_ramp_deferred"
+                        "inSampler0, inSampler1, inRampSampler2",
+                        "",
                     ),
                 },
             ),
@@ -804,32 +479,57 @@ class BlenderEntityImportTests(unittest.TestCase):
                 72,
                 {
                     "6f62459a7e6472f7e324bbfd6f863e9b": (
-                        "isa_buggy_compact_deferred"
+                        "inSampler0",
+                        "inSampler2",
                     ),
                     "c0c99abb39f9e039272da739390ad8f9": (
-                        "isa_buggy_secondary_material_deferred"
+                        "inSampler0, inSampler1",
+                        "",
                     ),
-                    "4e627d3e772982d7744b52997d7652d4": None,
+                    "4e627d3e772982d7744b52997d7652d4": (
+                        "",
+                        "",
+                    ),
                     "ef63afc5d7b34083a33cd95d15f245e1": (
-                        "isa_buggy_layered_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler4, inSampler5",
                     ),
                     "4f122b99db7e4223fd2865254cf1d158": (
-                        "isa_buggy_secondary_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler3",
                     ),
-                    "84bf4d0f1cc0cfa07c99026d56dbc6a7": None,
-                    "d88b4827b93df92d3d55a281ad3f80bd": None,
+                    "84bf4d0f1cc0cfa07c99026d56dbc6a7": (
+                        "inSampler0, inSampler1",
+                        "",
+                    ),
+                    "d88b4827b93df92d3d55a281ad3f80bd": (
+                        "inSampler0, inSampler1",
+                        "",
+                    ),
                     "6ecc1dabafc42f2a93c41a50df1b6687": (
-                        "isa_buggy_layered_deferred"
+                        "inSampler2, inSampler0",
+                        "inSampler4, inSampler5",
                     ),
-                    "68ae7bd3dc772eba0f771647de94cb4f": None,
+                    "68ae7bd3dc772eba0f771647de94cb4f": (
+                        "inSampler0, inSampler1, inSampler2",
+                        "inSampler3",
+                    ),
                     "f8f6ce14f8ba83f5f28a17da586ce44a": (
-                        "isa_buggy_ramp_deferred_r49"
+                        "inSampler0, inRampSampler1",
+                        "",
                     ),
-                    "76ffdeeb808e529cf740647846a61a6a": None,
+                    "76ffdeeb808e529cf740647846a61a6a": (
+                        "",
+                        "inSampler3",
+                    ),
                     "aab8fd8e71d04ac7493f3ce2ec02acb4": (
-                        "isa_buggy_response_ramp_deferred_r49"
+                        "inSampler0, inSampler1, inRampSampler2",
+                        "",
                     ),
-                    "ed0bf92f2fbcc1902857fbc6aabb9500": None,
+                    "ed0bf92f2fbcc1902857fbc6aabb9500": (
+                        "inSampler0, inSampler1",
+                        "",
+                    ),
                 },
             ),
             (
@@ -842,15 +542,21 @@ class BlenderEntityImportTests(unittest.TestCase):
                 368,
                 12,
                 {
-                    "6663cddd2e0e77f8f5122319895b05de": None,
+                    "6663cddd2e0e77f8f5122319895b05de": (
+                        "",
+                        "",
+                    ),
                     "a61e51472c418e6f30154536683653fd": (
-                        "isa_exoskeleton_layered_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler3, inSampler4",
                     ),
                     "7de10c6edd018eeed89312a403ef4f83": (
-                        "isa_exoskeleton_response_deferred"
+                        "inSampler0, inSampler1",
+                        "",
                     ),
                     "a715f1d41d0e6be11eaea6d4071df562": (
-                        "isa_exoskeleton_layered_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler3, inSampler4",
                     ),
                 },
             ),
@@ -865,36 +571,57 @@ class BlenderEntityImportTests(unittest.TestCase):
                 958,
                 63,
                 {
-                    "dba9a590a94521dfe9d6c8bde893b51d": None,
-                    "9226fca0d5b4e93ef67ad5ba9c9f4bc0": None,
+                    "dba9a590a94521dfe9d6c8bde893b51d": (
+                        "inSampler0, inSampler1",
+                        "",
+                    ),
+                    "9226fca0d5b4e93ef67ad5ba9c9f4bc0": (
+                        "inSampler0, inSampler1",
+                        "",
+                    ),
                     "d8de6701c66b7caece3b70e3555b198b": (
-                        "isa_tank_compact_deferred"
+                        "inSampler0",
+                        "inSampler2",
                     ),
                     "8735cb04da386a30d617748a6c942f86": (
-                        "isa_aapc_ramp_deferred"
+                        "inSampler0, inSampler1, inRampSampler2",
+                        "",
                     ),
-                    "4e627d3e772982d7744b52997d7652d4": None,
+                    "4e627d3e772982d7744b52997d7652d4": (
+                        "",
+                        "",
+                    ),
                     "4a209aac9aeef3306dce19e46527d0fa": (
-                        "isa_aapc_layered_deferred"
+                        "inSampler0",
+                        "inSampler3, inSampler2",
                     ),
                     "b87a2ff0d9c2aad4cdbd231b0cc2b9d6": (
-                        "isa_aapc_layered_deferred"
+                        "inSampler0",
+                        "inSampler3, inSampler2",
                     ),
                     "152325d374d7231cd503d72edc7e5de7": (
-                        "isa_aapc_layered_deferred"
+                        "inSampler0",
+                        "inSampler2, inSampler3",
                     ),
                     "1ed8c531fb7f936c69492669042b94f0": (
-                        "isa_aapc_layered_deferred"
+                        "inSampler0",
+                        "inSampler2, inSampler3",
                     ),
                     "616083d7b97f21c7175a098bbc01b493": (
-                        "isa_aapc_ramp_deferred_g49"
+                        "inSampler0, inRampSampler1",
+                        "",
                     ),
-                    "b70abca563d77e78e524175957fe9d76": None,
+                    "b70abca563d77e78e524175957fe9d76": (
+                        "inSampler0",
+                        "inSampler1",
+                    ),
                     "406ed5c26dc5c3d5d3ed3fc501004304": (
-                        "isa_aapc_compact_masked_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler2",
                     ),
                     "9688112c2f4711397c49debe72fcd216": (
-                        "isa_aapc_compact_masked_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler2",
                     ),
                 },
             ),
@@ -908,10 +635,15 @@ class BlenderEntityImportTests(unittest.TestCase):
                     "arctowerhi_mainsquareartbsp.core"
                 ),
                 20,
-                6,
+                21,
                 {
                     "f8ad3999502f015448dce15888a17263": (
-                        "hgh_atac_deferred"
+                        "inSampler0",
+                        "inSampler2",
+                    ),
+                    "7b06954c0ebe23278db15f7ed72467bd": (
+                        "inSampler0",
+                        "inSampler2",
                     ),
                 },
             ),
@@ -926,18 +658,25 @@ class BlenderEntityImportTests(unittest.TestCase):
                 683,
                 20,
                 {
-                    "41fbce422ba9b57233d82e90965cc6d7": None,
+                    "41fbce422ba9b57233d82e90965cc6d7": (
+                        "inSampler0, inSampler1",
+                        "",
+                    ),
                     "7511eed9983ae59c434a301c52d28ccf": (
-                        "hgh_cruiser_compact_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler4",
                     ),
                     "cfb995ef1c6f06bb97384e211a4d4b81": (
-                        "hgh_cruiser_deferred_g12_25"
+                        "",
+                        "inSampler4",
                     ),
                     "def4c8fbe2b0ff5e5f00548cbb4ef0ea": (
-                        "hgh_cruiser_compact_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler4",
                     ),
                     "1717d873cb90d6a8fc5cc44dac5d7fc8": (
-                        "hgh_cruiser_layered_deferred"
+                        "inSampler0, inSampler1",
+                        "inSampler2",
                     ),
                 },
             ),
@@ -954,16 +693,20 @@ class BlenderEntityImportTests(unittest.TestCase):
                 16,
                 {
                     "f1ef6049dec3cd24a903e307d77f0be4": (
-                        "isa_cruiser_layered_deferred"
+                        "inSampler1, inSampler0, inSampler2",
+                        "inSampler5, inSampler6",
                     ),
                     "c6dcc542d690fc4761ab407049ad4873": (
-                        "isa_cruiser_layered_deferred"
+                        "inSampler0, inSampler1, inSampler2",
+                        "inSampler5, inSampler6",
                     ),
                     "c4f7e7bcb20c3fc6c54b2e469dcb264b": (
-                        "isa_cruiser_masked_deferred"
+                        "inSampler0, inSampler1",
+                        "",
                     ),
                     "5b0789b6e9abb31163bdbe55a8111d99": (
-                        "isa_cruiser_layered_deferred"
+                        "inSampler0, inSampler1, inSampler2",
+                        "inSampler5, inSampler6",
                     ),
                 },
             ),
@@ -974,7 +717,7 @@ class BlenderEntityImportTests(unittest.TestCase):
             core_path,
             entity_id,
             expected_meshes,
-            expected_profiles,
+            expected_materials,
         ) in cases:
             with self.subTest(vehicle=vehicle):
                 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -997,9 +740,7 @@ class BlenderEntityImportTests(unittest.TestCase):
                 )
 
                 self.assertEqual(expected_meshes, result.meshes)
-                self.assert_vehicle_material_profiles(
-                    expected_profiles
-                )
+                self.assert_measured_materials(expected_materials)
 
     @unittest.skipUnless(
         os.environ.get("KZ2_EXHAUSTIVE_E2E") == "1",
@@ -1151,58 +892,38 @@ class BlenderEntityImportTests(unittest.TestCase):
             "Gunner_Bone",
             child_entities[0]["kz2_attachment_target_name"],
         )
-        self.assert_tank_material_profiles(
+        self.assert_measured_materials(
             {
                 "37118f7b07d5263cfeee4f6d6b6a7ba4": (
-                    "hgh_tank_layered_deferred",
-                    "inSampler3",
-                    "inSampler4",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler3, inSampler4",
                 ),
                 "90f8c2677ed634533711eb2bfed57af0": (
-                    "hgh_tank_layered_deferred",
-                    "inSampler3",
-                    "inSampler4",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler3, inSampler4",
                 ),
                 "6cf769273cef73fc83c4b5f780adfebc": (
-                    "hgh_tank_layered_deferred",
-                    "inSampler3",
-                    "inSampler4",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler3, inSampler4",
                 ),
                 "e03466b9264b1c8a6e663a39cb0f511e": (
-                    "hgh_tank_track_deferred",
+                    "inSampler0, inSampler1",
                     "inSampler4",
-                    None,
-                    "inSampler2",
-                    "inSampler1",
                 ),
                 "b0a8b52eb0560707ecc42dc8c1ec7f88": (
-                    "hgh_tank_compact_deferred",
+                    "inSampler0",
                     "inSampler2",
-                    None,
-                    "inSampler1",
-                    None,
                 ),
                 "a58e7b007d4d88e2ddfaa61af86a4ab7": (
-                    "hgh_tank_packed_g49",
-                    None,
-                    None,
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "",
                 ),
                 "5c879214cf2789ce4728d5de9d9cbc16": (
-                    "hgh_tank_packed_r49",
-                    None,
-                    None,
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "",
                 ),
-            }
+            },
+            complete=False,
         )
         self.assertEqual(2, len(result.warnings))
         self.assertTrue(
@@ -1413,58 +1134,38 @@ class BlenderEntityImportTests(unittest.TestCase):
                 for action in actions
             )
         )
-        self.assert_tank_material_profiles(
+        self.assert_measured_materials(
             {
                 "c4de041dda84841306f1f2921c995c89": (
-                    "isa_tank_layered_deferred",
-                    "inSampler2",
-                    "inSampler3",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler2, inSampler3",
                 ),
                 "7a83011fface8f01eca0b3604fb22f5a": (
-                    "isa_tank_layered_deferred",
-                    "inSampler2",
-                    "inSampler3",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler2, inSampler3",
                 ),
                 "710036fa5d9aaddd90279f934e1c7275": (
-                    "isa_tank_layered_deferred",
-                    "inSampler2",
-                    "inSampler3",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler2, inSampler3",
                 ),
                 "0a1b584d6a258c6dc25610e3289d5406": (
-                    "isa_tank_layered_deferred",
-                    "inSampler2",
-                    "inSampler3",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler2, inSampler3",
                 ),
                 "ef5c0a58695ab51ed3bd2e44d1ea0c91": (
-                    "isa_tank_layered_deferred",
-                    "inSampler2",
-                    "inSampler3",
-                    "inSampler1",
-                    None,
+                    "inSampler0",
+                    "inSampler2, inSampler3",
                 ),
                 "2283f987591d17d65f60db32222736bb": (
-                    "isa_tank_track_deferred",
+                    "inSampler0, inSampler1",
                     "inSampler3",
-                    None,
-                    "inSampler2",
-                    "inSampler1",
                 ),
                 "d8de6701c66b7caece3b70e3555b198b": (
-                    "isa_tank_compact_deferred",
+                    "inSampler0",
                     "inSampler2",
-                    None,
-                    "inSampler1",
-                    None,
                 ),
-            }
+            },
+            complete=False,
         )
         self.assertEqual(2, len(result.warnings))
         self.assertTrue(
@@ -1620,82 +1321,23 @@ class BlenderEntityImportTests(unittest.TestCase):
         self.assertEqual("neck", helmet.parent_bone)
         self.assertEqual(0, helmet["kz2_destructibility_part_id"])
         self.assertTrue(helmet["kz2_destructibility_bone_attached"])
-        expected_profiles = {
-            "2ee5e3ff3a42dd5cd1f33374891901f0": (
-                "hgh_character_deferred_g24_5",
-                "G",
-                24.5,
-            ),
-            "3d23b1bce366078a44c0bfe6ac133f61": (
-                "hgh_character_deferred_r14_7024",
-                "R",
-                14.7024,
-            ),
-            "1de0cb0694403a758185efc552229c6d": (
-                "hgh_character_deferred_r49",
-                "R",
-                49.0,
-            ),
-            "ea746cea3656762cd8b70a78060d9654": (
-                "hgh_character_deferred_r49",
-                "R",
-                49.0,
-            ),
-        }
-        imported_materials = {
-            material["kz2_shader_object_id"]: material
-            for obj in imported_objects
-            if obj.type == "MESH"
-            for material in obj.data.materials
-            if material is not None
-            and material.get("kz2_shader_object_id") in expected_profiles
-        }
         self.assertEqual(4, result.materials)
-        self.assertEqual(expected_profiles.keys(), imported_materials.keys())
-        for shader_object_id, (
-            profile_id,
-            power_channel,
-            power_scale,
-        ) in expected_profiles.items():
-            with self.subTest(shader_object_id=shader_object_id):
-                material = imported_materials[shader_object_id]
-                self.assertEqual(profile_id, material["kz2_profile_id"])
-                self.assertEqual(
-                    power_channel,
-                    material["kz2_profile_specular_power_channel"],
+        self.assert_measured_materials(
+            {
+                shader_id: ("inSampler0", "inSampler3")
+                for shader_id in (
+                    "2ee5e3ff3a42dd5cd1f33374891901f0",
+                    "3d23b1bce366078a44c0bfe6ac133f61",
+                    "1de0cb0694403a758185efc552229c6d",
+                    "ea746cea3656762cd8b70a78060d9654",
                 )
-                self.assertEqual(
-                    power_scale,
-                    material["kz2_profile_specular_power_scale"],
-                )
-                self.assertEqual(
-                    "B",
-                    material["kz2_profile_specular_intensity_channel"],
-                )
-                self.assertFalse(material["kz2_profile_normal_y_flip"])
-                self.assertTrue(material["kz2_preview_normal_y_flip"])
-                principled = next(
-                    node
-                    for node in material.node_tree.nodes
-                    if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                )
-                self.assertEqual(
-                    "KZ2_NormalMap",
-                    principled.inputs["Normal"].links[0].from_node.name,
-                )
-                self.assertEqual(
-                    "KZ2_Roughness",
-                    principled.inputs["Roughness"].links[0].from_node.name,
-                )
+            }
+        )
         self.assertEqual(
             "ea746cea3656762cd8b70a78060d9654",
             helmet.data.materials[0]["kz2_shader_object_id"],
         )
-        self.assertEqual(1, len(result.warnings))
-        self.assertIn(
-            "model could not be resolved",
-            result.warnings[0],
-        )
+        self.assertEqual([], result.warnings)
 
     @unittest.skipUnless(
         os.environ.get("KZ2_EXHAUSTIVE_E2E") == "1",
@@ -1813,66 +1455,34 @@ class BlenderEntityImportTests(unittest.TestCase):
                     ),
                 )
 
+        self.assert_measured_materials(
+            {
+                shader_id: ("inSampler0, vertex color", "")
+                for shader_id in (
+                    "8b87b9478d05f0dce11dc5c7be09a657",
+                    "0baf0706e8b84648060ad143b16824ac",
+                )
+            }
+        )
         materials = {
-            material["kz2_profile_id"]: material
+            material["kz2_shader_object_id"]: material
             for material in bpy.data.materials
-            if material.get("kz2_profile_id")
-            in {"hgh_fighter_skinned", "hgh_fighter_static"}
         }
-        self.assertEqual(
-            {"hgh_fighter_skinned", "hgh_fighter_static"},
-            materials.keys(),
-        )
-        for profile_id, material in materials.items():
-            with self.subTest(profile_id=profile_id):
-                self.assertEqual(
-                    "G",
-                    material["kz2_profile_specular_power_channel"],
-                )
-                self.assertEqual(
-                    24.5,
-                    material["kz2_profile_specular_power_scale"],
-                )
-                self.assertEqual(
-                    "B",
-                    material["kz2_profile_specular_intensity_channel"],
-                )
-                principled = next(
-                    node
-                    for node in material.node_tree.nodes
-                    if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                )
-                self.assertEqual(
-                    "KZ2_Roughness",
-                    principled.inputs["Roughness"].links[0].from_node.name,
-                )
-                self.assertEqual(
-                    "Non-Color",
-                    material.node_tree.nodes[
-                        "KZ2_01_inSampler1"
-                    ].image.colorspace_settings.name,
-                )
-
-        skinned = materials["hgh_fighter_skinned"]
-        principled = next(
-            node
-            for node in skinned.node_tree.nodes
-            if node.bl_idname == "ShaderNodeBsdfPrincipled"
-        )
-        self.assertEqual(
-            "KZ2_VertexEmissionSquared",
-            principled.inputs["Emission Color"].links[0].from_node.name,
-        )
-        self.assertEqual(
-            "RGB squared",
-            skinned["kz2_preview_vertex_emission"],
-        )
+        for material in materials.values():
+            surface = material.node_tree.nodes["KZ2_Surface"]
+            # The baked vertex light is stored as a square root.
+            squared = surface.inputs["Emission Color"].links[0].from_node
+            self.assertEqual(2.0, squared.inputs["Gamma"].default_value)
+            self.assertEqual(
+                "KZ2Color",
+                squared.inputs["Color"].links[0].from_node.layer_name,
+            )
         fighter_mesh = next(
             obj.data
             for obj in bpy.data.objects
             if obj.type == "MESH"
-            and obj.data.materials
-            and obj.data.materials[0] == skinned
+            and list(obj.data.materials)
+            == [materials["8b87b9478d05f0dce11dc5c7be09a657"]]
         )
         self.assertIsNotNone(fighter_mesh.color_attributes.get("KZ2Color"))
 
@@ -2053,56 +1663,18 @@ class BlenderEntityImportTests(unittest.TestCase):
                 for obj in attached
             )
         )
-        expected_shader_ids = {
-            "b80f807760feca99a0e4c53ba91a6475",
-            "c1b648b75e0293d6900410fb35a360f2",
-            "42b632e84a4076e078327f99496fb80b",
-            "26fc5ce3f03d759bc972fc0298994324",
-        }
-        materials = {
-            material["kz2_shader_object_id"]: material
-            for obj in imported_objects
-            if obj.type == "MESH"
-            for material in obj.data.materials
-            if material is not None
-            and material.get("kz2_shader_object_id") in expected_shader_ids
-        }
         self.assertEqual(4, result.materials)
-        self.assertEqual(expected_shader_ids, materials.keys())
-        for shader_object_id, material in materials.items():
-            with self.subTest(shader_object_id=shader_object_id):
-                self.assertEqual(
-                    "character_standard_deferred",
-                    material["kz2_profile_id"],
+        self.assert_measured_materials(
+            {
+                shader_id: ("inSampler0", "inSampler3")
+                for shader_id in (
+                    "b80f807760feca99a0e4c53ba91a6475",
+                    "c1b648b75e0293d6900410fb35a360f2",
+                    "42b632e84a4076e078327f99496fb80b",
+                    "26fc5ce3f03d759bc972fc0298994324",
                 )
-                self.assertEqual("proven", material["kz2_profile_status"])
-                self.assertEqual(
-                    "inSampler3",
-                    material["kz2_profile_normal_sampler"],
-                )
-                texture_nodes = {
-                    node.get("kz2_sampler"): node
-                    for node in material.node_tree.nodes
-                    if node.bl_idname == "ShaderNodeTexImage"
-                }
-                self.assertEqual(
-                    "Non-Color",
-                    texture_nodes["inSampler1"].image.colorspace_settings.name,
-                )
-                self.assertEqual(
-                    "Non-Color",
-                    texture_nodes["inSampler2"].image.colorspace_settings.name,
-                )
-                principled = next(
-                    node
-                    for node in material.node_tree.nodes
-                    if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                )
-                self.assertEqual(
-                    "KZ2_NormalMap",
-                    principled.inputs["Normal"].links[0].from_node.name,
-                )
-                self.assertFalse(principled.inputs["Roughness"].is_linked)
+            }
+        )
 
 
 if __name__ == "__main__":

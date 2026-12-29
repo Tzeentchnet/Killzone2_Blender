@@ -5,6 +5,11 @@ from __future__ import annotations
 import struct
 from typing import TYPE_CHECKING
 
+try:
+    import numpy as _numpy
+except ModuleNotFoundError:
+    _numpy = None  # type: ignore[assignment]
+
 from .binary import BinaryReader
 from .model import (
     BoneBindings,
@@ -12,6 +17,7 @@ from .model import (
     LodMesh,
     LodMeshPart,
     Matrix4,
+    MeshLighting,
     MultiMesh,
     MultiMeshPart,
     Primitive,
@@ -30,6 +36,8 @@ from .model import (
 )
 
 if TYPE_CHECKING:
+    from numpy import ndarray
+
     from .core import CoreObject
     from .decoder import CoreDecoder
 
@@ -122,7 +130,7 @@ def parse_index_array(
     reader.align(4)
     index_count = _bounded_i32(reader, "index count", MAX_VERTICES * 6)
     unknown = reader.read(8)
-    indexes = tuple(reader.u16() for _ in range(index_count))
+    indexes = struct.unpack(f">{index_count}H", reader.read(2 * index_count))
     if index_count % 3:
         reader.fail(
             "triangle-list index count is not divisible by three",
@@ -187,8 +195,33 @@ def parse_static_mesh(
         mesh_base_unknown=unknown,
         primitives=primitives,
         local_translate_scale=local_translate_scale,
-        static_mesh_tail=reader.read(reader.remaining),
+        lighting=_read_mesh_lighting(reader),
     )
+
+
+def _read_mesh_lighting(reader: BinaryReader) -> MeshLighting:
+    return MeshLighting(
+        cast_shadows=reader.u8() != 0,
+        cast_dynamic_shadows=reader.u8() != 0,
+        occluder_only=_read_choice(reader, "mesh render type", 1) == 1,
+        shadow_depth_bias=reader.f32(),
+        adds_light_depth_bias=(
+            _read_choice(reader, "mesh shadow bias mode", 1) == 1
+        ),
+        shadow_cull_mode=_read_choice(reader, "mesh shadow cull mode", 2),
+        minimum_screen_size_for_shadows=reader.u8(),
+    )
+
+
+def _read_choice(reader: BinaryReader, label: str, maximum: int) -> int:
+    value = reader.i32()
+    if not 0 <= value <= maximum:
+        reader.fail(
+            f"unsupported {label}",
+            expected=f"0..{maximum}",
+            observed=value,
+        )
+    return value
 
 
 def parse_lod_mesh(
@@ -264,7 +297,7 @@ def parse_skinned_mesh(
 ) -> SkinnedMesh:
     prefix, mesh_unknown = read_mesh_prefix(decoder, reader)
     skeleton = decoder.core.read_reference(reader)
-    unknown = reader.read(19)
+    lighting = _read_mesh_lighting(reader)
     bindings = decoder.core.read_reference(reader)
     skin_info = decoder.core.read_reference(reader)
     primitive_count = reader.count("skinned primitive count", maximum=1_000_000)
@@ -281,13 +314,13 @@ def parse_skinned_mesh(
         prefix=prefix,
         mesh_base_unknown=mesh_unknown,
         skeleton=skeleton,
-        unknown=unknown,
         bone_bindings=bindings,
         skin_info=skin_info,
         primitives=primitives,
         render_effects=effects,
         position_bounds_scale=scale,
         position_bounds_offset=offset,
+        lighting=lighting,
     )
 
 
@@ -352,80 +385,52 @@ def declaration_size(declaration: VertexDeclaration) -> int:
     return component_size * declaration.component_count
 
 
-def decode_semantic(
+def decode_semantic_array(
     vertex_array: VertexArray,
     semantic: int,
-) -> tuple[tuple[float, ...], ...] | None:
+    vertices: ndarray | None = None,
+) -> ndarray | None:
+    """Decode one semantic of all vertices, or of the ones listed, with NumPy.
+
+    Retail levels share one vertex array between many primitives, so callers
+    should pass the few vertices that they need.
+    """
+
     for stream in vertex_array.streams:
         for declaration in stream.declarations:
-            if declaration.semantic != semantic:
-                continue
-            return tuple(
-                decode_vertex_element(
-                    stream.data,
-                    vertex_index * stream.stride + declaration.byte_offset,
-                    declaration,
-                )
-                for vertex_index in range(vertex_array.vertex_count)
-            )
+            if declaration.semantic == semantic:
+                table = _numpy.frombuffer(stream.data, dtype=_numpy.uint8)
+                table = table.reshape(vertex_array.vertex_count, stream.stride)
+                start = declaration.byte_offset
+                raw = table[:, start : start + declaration_size(declaration)]
+                if vertices is not None:
+                    raw = raw[vertices]
+                return _decode_elements(_numpy.ascontiguousarray(raw), declaration)
     return None
 
 
-def decode_vertex_element(
-    data: bytes,
-    offset: int,
-    declaration: VertexDeclaration,
-) -> tuple[float, ...]:
+def _decode_elements(raw: ndarray, declaration: VertexDeclaration) -> ndarray:
     storage = VertexStorage(declaration.storage_type)
-    count = declaration.component_count
-    if storage is VertexStorage.SIGNED_SHORT_NORMALIZED:
-        values = struct.unpack_from(f">{count}h", data, offset)
-        return tuple(max(-1.0, value / 32767.0) for value in values)
-    if storage is VertexStorage.FLOAT:
-        return tuple(float(value) for value in struct.unpack_from(f">{count}f", data, offset))
-    if storage is VertexStorage.HALF_FLOAT:
-        return tuple(float(value) for value in struct.unpack_from(f">{count}e", data, offset))
-    if storage is VertexStorage.UNSIGNED_BYTE_NORMALIZED:
-        return tuple(value / 255.0 for value in data[offset : offset + count])
-    if storage is VertexStorage.SIGNED_SHORT:
-        return tuple(
-            float(value) for value in struct.unpack_from(f">{count}h", data, offset)
-        )
     if storage is VertexStorage.X11Y11Z10_NORMALIZED:
-        packed = struct.unpack_from(">I", data, offset)[0]
-        x = _signed_bits(packed & 0x7FF, 11)
-        y = _signed_bits((packed >> 11) & 0x7FF, 11)
-        z = _signed_bits((packed >> 22) & 0x3FF, 10)
-        return (
-            max(-1.0, x / 1023.0),
-            max(-1.0, y / 1023.0),
-            max(-1.0, z / 511.0),
-        )
-    if storage is VertexStorage.UNSIGNED_BYTE:
-        return tuple(float(value) for value in data[offset : offset + count])
-    raise ValueError("undefined vertex storage cannot be decoded")
-
-
-def blender_uv_pairs(
-    value: tuple[float, ...],
-    *,
-    flip_v: bool,
-) -> tuple[tuple[float, float], tuple[float, float]]:
-    if len(value) < 2:
-        raise ValueError("UV vertex element must contain at least two components")
-    source = (
-        value[0],
-        1.0 - value[1] if flip_v else value[1],
-    )
-    if len(value) < 4:
-        return source, source
-
-    # Packed level UV0 stores lightmap XY and a pre-flipped diffuse pair in ZW.
-    diffuse = (
-        value[2],
-        value[3] if flip_v else 1.0 - value[3],
-    )
-    return source, diffuse
+        packed = raw.view(">u4")[:, 0].astype(_numpy.uint32)
+        # Shift each field to the top of a signed word to extend its sign.
+        fields = _numpy.stack([packed << 21, packed << 10, packed], axis=1)
+        signed = fields.astype(_numpy.uint32).view(_numpy.int32)
+        values = signed >> _numpy.array([21, 21, 22], dtype=_numpy.int32)
+        scale = _numpy.array([1023.0, 1023.0, 511.0], dtype=_numpy.float32)
+        return _numpy.maximum(values / scale, -1.0).astype(_numpy.float32)
+    data_type, divisor = {
+        VertexStorage.SIGNED_SHORT_NORMALIZED: (">i2", 32767.0),
+        VertexStorage.FLOAT: (">f4", None),
+        VertexStorage.HALF_FLOAT: (">f2", None),
+        VertexStorage.UNSIGNED_BYTE_NORMALIZED: ("u1", 255.0),
+        VertexStorage.SIGNED_SHORT: (">i2", None),
+        VertexStorage.UNSIGNED_BYTE: ("u1", None),
+    }[storage]
+    values = raw.view(data_type).astype(_numpy.float32)
+    if divisor is not None:
+        values = _numpy.maximum(values / _numpy.float32(divisor), -1.0)
+    return values
 
 
 def reconstruct_skin_position(
@@ -437,18 +442,6 @@ def reconstruct_skin_position(
         vertex.quantized_position[0] * scale[0] + offset[0],
         vertex.quantized_position[1] * scale[1] + offset[1],
         vertex.quantized_position[2] * scale[2] + offset[2],
-    )
-
-
-def reconstruct_static_position(
-    position: tuple[float, ...],
-    local_translate_scale: tuple[float, float, float, float],
-) -> tuple[float, float, float]:
-    scale = local_translate_scale[3]
-    return (
-        position[0] * scale + local_translate_scale[0],
-        position[1] * scale + local_translate_scale[1],
-        position[2] * scale + local_translate_scale[2],
     )
 
 
@@ -519,8 +512,3 @@ def _bounded_i32(
             observed=value,
         )
     return value
-
-
-def _signed_bits(value: int, bits: int) -> int:
-    sign = 1 << (bits - 1)
-    return value - (1 << bits) if value & sign else value

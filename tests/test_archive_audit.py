@@ -168,8 +168,8 @@ class ArchiveAuditTests(unittest.TestCase):
     def test_decoder_failures_are_bounded_and_fail_the_report(self) -> None:
         report = self._audit(
             [
-                ("folder/zeta.core", synthetic_core("Texture", b"")),
-                ("folder/alpha.core", synthetic_core("Texture", b"")),
+                ("folder/zeta.core", synthetic_core("Texture", b"\x00")),
+                ("folder/alpha.core", synthetic_core("Texture", b"\x00")),
             ]
         )
 
@@ -188,7 +188,7 @@ class ArchiveAuditTests(unittest.TestCase):
 
     def test_structure_only_skips_supported_decoders(self) -> None:
         report = self._audit(
-            [("folder/texture.core", synthetic_core("Texture", b""))],
+            [("folder/texture.core", synthetic_core("Texture", b"\x00"))],
             decode_supported=False,
         )
 

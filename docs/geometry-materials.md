@@ -14,8 +14,17 @@ Most named resources begin with a `ResourcePrefix`:
 1. adaptive index into the CORE `String` bank;
 2. one unknown `u8`.
 
-Mesh resources then carry another 29 bytes whose semantics are unknown. The
-importer preserves those bytes as `mesh_base_unknown`.
+Mesh resources then carry another 29 bytes. The reflection data in the
+executable names them:
+
+| Size | Field |
+|---:|---|
+| 4 | `DrawableCullInfo` flags (`u32`) |
+| 1 | `IsSkinned` (`bool`) |
+| 24 | Local bounding box: minimum and maximum (`f32[6]`) |
+
+The importer does not use these values and preserves the bytes as
+`mesh_base_unknown`.
 
 ## Vertex arrays
 
@@ -136,7 +145,23 @@ world_xyz = source_xyz * scale + translate_xyz
 ```
 
 This interpretation is **retail-validated** for normalized positions in
-optimized level chunks. The remaining 19 tail bytes are unknown/raw.
+optimized level chunks.
+
+The remaining 19 tail bytes are the lighting settings that static and skinned
+meshes share:
+
+| Encoding | Field |
+|---|---|
+| `u8` | Cast shadows |
+| `u8` | Cast dynamic shadows |
+| `i32` | Render type: 0 normal, 1 occluder only |
+| `f32` | Shadow depth bias |
+| `i32` | Shadow bias mode: 0 replaces the light's bias, 1 adds to it |
+| `i32` | Shadow cull mode, 0 to 2 |
+| `u8` | Minimum screen size for shadows |
+
+Meshes that do not cast shadows, such as every sky dome, have ray visibility
+for shadows turned off in Blender.
 
 ### Wrapper resources
 
@@ -153,10 +178,15 @@ so Blender initially hides non-primary variants.
 ### Blender mesh construction
 
 On Blender 5.2, vertices, triangle loops, and polygons are allocated in bulk
-and populated with `foreach_set` from contiguous NumPy arrays. Corner colors
-and UVs use the same bulk path after gathering values by loop vertex. The
-importer still validates source topology before assigning normals and
-attributes, and falls back to `Mesh.from_pydata` if NumPy is unavailable.
+and populated with `foreach_set` from contiguous NumPy arrays, which Blender
+bundles. Corner colors and UVs use the same bulk path after gathering values
+by loop vertex. The importer still validates source topology before assigning
+normals and attributes.
+
+Optimized level chunks share one large vertex array between many primitives.
+Each Blender mesh receives only the vertices that its own triangles use.
+Without that step, the map `mp_level_05` alone creates more than 79 million
+vertices instead of 0.66 million.
 
 Meshes with valid source normals use those custom normals without allocating
 Blender's redundant `sharp_face` attribute. Meshes without valid custom
@@ -164,28 +194,31 @@ normals retain flat shading.
 
 ## UV interpretation
 
-With the default V flip, an ordinary two-component UV is converted from
-`(u, v)` to `(u, 1-v)` and copied to both `UV0` and `DiffuseUV`.
+Retail vertex programs sample textures at `(u, 1 - v)`. With the default V
+flip, the importer therefore stores every UV pair as `(u, 1 - v)`.
 
-For an optimized four-component `UV0` declaration, the importer interprets:
+A four-component UV declaration holds two pairs. Each pair becomes its own UV
+layer:
 
-- `.xy` as lightmap UVs, exposed as `UV0`;
-- `.zw` as a pre-flipped diffuse pair, exposed as `DiffuseUV`.
+| Declaration | First pair | Second pair |
+|---|---|---|
+| `UV0` | `UV0` | `DiffuseUV` |
+| `UV1` | `UV1` | `UV1ZW` |
+| `UV2` | `UV2` | `UV2ZW` |
 
-With default settings the `.zw` V component is used as stored. Disabling the
-diagnostic V flip instead converts it to `1-w`. This asymmetric behavior is
-**retail-validated** against traced level shader variants, but it should not
-be generalized to every engine or shader revision without evidence.
+A two-component `UV0` is copied to both `UV0` and `DiffuseUV`.
 
-The ISA Intruder is an exact counterexample to treating stored `.zw` as
-universally pre-flipped. Its three retail vertex programs transform the
-source pair to `(z, 1-w)`. Their paired fragment programs sample that result
-for `inSampler0`: two variants use texture unit 2 with `tc8.xy`, while the
-third uses texture unit 1 with `tc2.zw`. Exact shader profiles therefore keep
-the `DiffuseUV` source layer but add a `(u, 1-v)` mapping node. This selection
-is keyed by the compiled shader hash, object ID, sampler signature, empty
-variable signature, and technique index; it is not keyed by vehicle or asset
-name.
+Which pair a texture uses is a property of the shader and not of the mesh.
+Vehicles and level geometry mostly read the second pair, characters mostly the
+first, and tiled detail maps scale either. The importer measures the pair, the
+scale, the rotation, and the offset for every sampler, as described in
+[Measured shaders](#measured-shaders), and connects a UV Map and a Mapping
+node where they are needed.
+
+Earlier versions assumed that the second pair was already flipped. That held
+for some lightmapped level shaders only because the importer compensated
+elsewhere, and it mirrored textures on several vehicles, for example the tyres
+of the ISA buggy.
 
 ## Skinned geometry
 
@@ -193,7 +226,8 @@ name.
 
 1. common mesh prefix;
 2. skeleton reference;
-3. 19 unknown bytes;
+3. 19 bytes of lighting settings, as in
+   [`StaticMeshResource`](#staticmeshresource);
 4. bone-bindings reference;
 5. skin-info reference;
 6. primitive references;
@@ -334,8 +368,9 @@ ARGB remap selects or forces channels before the importer returns RGBA.
 ### `RenderEffectResource`
 
 After its resource prefix, a render effect contains an animator reference, a
-compact technique count, and the techniques. Unparsed trailing bytes are
-preserved.
+compact technique count, and the techniques. The trailing bytes are preserved.
+They hold the valid-technique bit field (`u32`), the sort mode (0 off, 1 front
+to back, 2 back to front), the sort order, and the base vertex format.
 
 Each technique contains:
 
@@ -348,18 +383,29 @@ Each technique contains:
 The 27-byte state is framed as:
 
 ```text
-u8 unknown_leading_flag       # enforced zero
-i32 cull_mode
-i32 blend_mode
+u8 use_stencil                # 0 or 1
+i32 cull_mode                 # 0 off, 1 clockwise, 2 counter-clockwise
+i32 blend_mode                # see below
 u8 write_depth
-i32 depth_test_func
-i32 alpha_test_func
+i32 depth_test_func           # compare function
+i32 alpha_test_func           # compare function
 u8 alpha_test_value
 u8 enable_depth_bias
 u8 enable_depth_clamp
 u16 color_mask
-i32 technique_type
+i32 technique_type            # see below
 ```
+
+The enumerations come from the reflection data in the executable. A value
+outside an enumeration is rejected.
+
+- Compare functions 0 to 7 are never, less, equal, less or equal, greater, not
+  equal, greater or equal, and disabled.
+- The blend modes that retail materials use most are 0 write, 3 add, 5 alpha
+  blend, 8 alpha add, and 11 premultiplied alpha blend.
+  [model.py](../io_scene_killzone2/kz2_assets/model.py) lists all of them.
+- Technique types 2 to 17 write the deferred G-buffer. Types 18, 19, and 20
+  are forward passes at full, half, and quarter resolution.
 
 A texture binding is a sampler-name index, texture reference, raw/decoded
 `f16` mip bias, and packed `u16` sampler state. The importer exposes the
@@ -381,239 +427,148 @@ After the prefix:
 3. compiled shader-object bytes.
 
 Bytes 8..11 of the compiled object must equal `SHO\x08`. The complete object
-is SHA-256 hashed for exact preview-profile matching. The importer does not
-generally translate the compiled RSX program.
+is SHA-256 hashed, so that equal shaders are analyzed once. The hash is stored on
+the Blender material as `kz2_shader_body_sha256`.
 
 ## Blender preview interpretation
 
 The render graph is preserved more completely than it is reproduced.
-Technique zero supplies Blender preview nodes. Exact profiles are selected by
-combinations of shader-object ID, full shader hash, ordered sampler signature,
-variable signature, and technique index.
+Technique zero supplies the Blender preview nodes. Its material is not taken
+from a table of known shaders: the importer runs the compiled shader and
+measures what it does.
 
-Profiles marked `proven` in the implementation cover representative M82,
-Sev, Reflection Room, HGH/ISA tanks, the ten audited vehicle roots, and all
-109 shader identities found across 33 representative character roots.
-"Proven" means the sampler role was established for that exact identity, not
-that the entire PS3 deferred shader has an equivalent Blender graph.
+### The G-buffer
 
-If no exact profile matches, an sRGB `inSampler0` texture is connected as an
-explicit `srgb_heuristic` base color. That fallback is a **guess**, not a
-format rule. Other numbered samplers remain available as named nodes rather
-than being assigned speculative roles.
+Every deferred material shader writes the same four outputs:
 
-### Corinth River/The New Sun sky preview
+| Output | Contents |
+|---:|---|
+| 0 | Albedo in RGB |
+| 1 | Light gathered so far, stored as a square root, in RGB |
+| 2 | View-space normal X and Y as two half floats |
+| 3 | Motion vector in RG, specular intensity in B, `log2(specular power) / 10.5` in A |
 
-Four exact profiles reproduce the compiled programs used by the five audited
-New Sun sky meshes:
+This layout was found in the notes of the
+[K2XPC](https://github.com/dodoflump/K2XPC) project. It is
+**retail-validated** here: the retail omni-light program expands output 3
+alpha with `exp2(10.5 * a)`, and all deferred materials produce plausible
+values in every output.
 
-| Meshes | Preview color | Preview opacity |
-|---|---|---|
-| `StaticMeshResource_12_P00` | Texture RGB | Texture alpha |
-| `StaticMeshResource_17_P00`, `StaticMeshResource_25_P00` | Texture RGB | Texture alpha multiplied by vertex alpha |
-| `StaticMeshResource_47_P00` | Texture RGB multiplied by squared vertex RGB | `clamp(1 - vertexAlpha / textureAlpha)` |
-| `StaticMeshResource_37_P01` | Eight-sampler layered composition | Shader-computed threshold mask |
+Forward passes write one finished color. Full-resolution passes store it
+linearly. Half- and quarter-resolution passes store its square root.
 
-The required normalized vertex RGBA stream is imported as a `FLOAT_COLOR`,
-corner-domain attribute named `KZ2Color`. Meshes without that stream are not
-assigned synthetic color data.
+### Measured shaders
 
-The eight-sampler profile no longer treats `inSampler0` as albedo. It
-reproduces the decoded primary and secondary layers, two differently
-positioned samples of `inSampler1`, vertex-color modulation, and the final
-threshold opacity. Its source vertex program exposes ten animated
-`place2dTexture` offsets. Blender reproduces their decoded zero-offset
-defaults for a deterministic static preview; runtime animation of those
-offsets is not imported.
+Because an output means the same in every shader, the response of a shader to
+its inputs identifies its material model:
 
-### Tangent-space normal preview
+1. [shader_program.py](../io_scene_killzone2/kz2_assets/shader_program.py)
+   decodes the vertex and fragment microcode of a `SHO` object and evaluates
+   it with NumPy for many inputs at once.
+2. [shader_analysis.py](../io_scene_killzone2/kz2_assets/shader_analysis.py)
+   changes one texture channel, vertex color channel, or UV component at a
+   time. The change of each output shows which channel drives albedo,
+   emission, opacity, normal, specular intensity, and gloss, and with which
+   factor and exponent.
+3. The model that results is compared with the shader for independent random
+   inputs. A term that does not match is reported as unknown.
+4. [material_graph.py](../io_scene_killzone2/material_graph.py) builds the
+   Blender nodes from the measured terms.
 
-The compiled fragment programs for the exact HGH dropship and four HGH
-character profiles establish this path:
+The material property `kz2_preview_status` tells how far to trust a preview:
 
-1. `inSampler3` is bound to texture unit zero.
-2. The texture instruction expands every RGB component with
-   `normal = encoded * 2 - 1`.
-3. R weights the vertex tangent, G weights the vertex binormal, and B weights
-   the vertex normal. The shader does not negate G.
+| Value | Meaning |
+|---|---|
+| `measured` | Color, emission, and opacity match the shader for random inputs |
+| `approximate` | At least one of them is only the closest simple product, or shows one texture of a blend that the model cannot express |
+| `assumed` | The shader could not be evaluated; the first sRGB texture is shown |
 
-Those profiles therefore connect `inSampler3` through a Blender Normal Map
-node. The default mesh import changes `(u, v)` to `(u, 1-v)`, reversing the
-tangent basis's Y direction, so the preview compensates with encoded
-`G = 1-G`. Disabling **Flip UV V** also disables that compensation. This is a
-coordinate-basis correction rather than a guessed DirectX/OpenGL convention.
+`kz2_color_samplers` and `kz2_normal_samplers` name the textures that were
+used. A texture node without a connection is an input that no measured term
+needs, such as a light-probe cubemap.
 
-The tank programs prove the same tangent-space expansion and source Y sign,
-but use several sampler layouts:
+The analysis covers these forms:
 
-| Family | Base normal | Detail normal |
-|---|---|---|
-| HGH layered body | `inSampler3` | `inSampler4` |
-| HGH tracks | `inSampler4` | None |
-| HGH compact | `inSampler2` | None |
-| ISA layered body | `inSampler2` | `inSampler3` |
-| ISA tracks | `inSampler3` | None |
-| ISA compact | `inSampler2` | None |
+- **Color** is a tint times any number of factors. A factor is
+  `offset + scale * source ^ exponent`, where the source is the RGB or one
+  channel of a texture or of the vertex color.
+- **Opacity** is a scalar product of the same form, or one minus it.
+  `1 - vertexAlpha / textureAlpha` is a common dissolve.
+- **Cutouts** compare a scalar product with a threshold. They reproduce the
+  `KIL` instructions of foliage, fences, and hair.
+- **Normals** add the slopes of all contributing maps. Both RGB maps and maps
+  that store only X and Y in two channels are supported, with the measured
+  strength and sign of each axis.
+- **Ramps** that depend on the view or on engine values are sampled at one
+  neutral position.
 
-The base normals are connected with the same imported-V compensation. The
-layered body programs also prove that the additional sampler is a normal
-detail layer: HGH applies `detail * 0.6 + 0.7`, while ISA scales the detail
-sample by `2` before its profile-specific combination. Blender retains these
-textures as labeled non-color nodes but does not connect them through an
-inexact generic normal blend.
+Effects are often too complex for this model. A fully opaque sheet is a worse
+preview than an estimate, so the opacity and color of blended materials fall
+back to the closest product of up to four factors, and the material is marked
+`approximate`. In a census of the 752 blended retail effects, 444 opacity terms
+matched exactly and 57 were estimated.
 
-The audited Intruder, AAPC, buggy, exoskeleton, ATAC, and cruiser programs use
-the same positive tangent-basis convention. Their exact profiles therefore
-also set `normal_y_flip=False`; Blender applies only the imported-UV basis
-compensation described above.
+### Specular
 
-The audited standard, compact-normal, layered, skin, hair, specialized, and
-Visari character programs likewise identify conventional RGB tangent-space
-normals. Their primary normals use the same imported-V compensation.
-Character detail/wrinkle samplers are retained as labeled Non-Color nodes
-because the source programs blend them with masks or response terms that the
-Principled preview does not yet reproduce.
-
-An exact shader profile is stronger evidence of data interpretation than the
-texture resource's generic color flag. If a proven normal, detail-normal, or
-packed-material sampler is marked sRGB in the source, or an exact character
-profile identifies a mask, response ramp, IBL input, or packed normal, the
-importer creates a separate Non-Color Blender image view for that role and
-records `kz2_color_space_override = shader_profile` on it. A color use of the
-same source texture can retain its original sRGB image independently.
-
-Profiles whose shader-space Y sign remains unknown keep their normal sampler
-as labeled metadata and do not connect it to the surface normal.
-
-### Packed material preview
-
-The same exact fragment programs bind `inSampler1` to texture unit two. The
-following channel operations are proven from their RSX instructions:
-
-| Shader object ID | Specular power | Specular intensity |
-|---|---|---|
-| `c54604143359f6cb1e7766c8fa2a3b38` | `G * 98` | B |
-| `8b87b9478d05f0dce11dc5c7be09a657`, `0baf0706e8b84648060ad143b16824ac` | `G * 24.5` | B |
-| `2ee5e3ff3a42dd5cd1f33374891901f0` | `G * 24.5` | B |
-| `3d23b1bce366078a44c0bfe6ac133f61` | `R * 14.7024` | B |
-| `1de0cb0694403a758185efc552229c6d` | `R * 49` | B |
-| `ea746cea3656762cd8b70a78060d9654` | `R * 49` | B |
-| `37118f7b07d5263cfeee4f6d6b6a7ba4`, `90f8c2677ed634533711eb2bfed57af0`, `6cf769273cef73fc83c4b5f780adfebc` | `G * 49` | B |
-| `e03466b9264b1c8a6e663a39cb0f511e` | `R * 49` | B |
-| `b0a8b52eb0560707ecc42dc8c1ec7f88` | `R * 49` | B |
-| `a58e7b007d4d88e2ddfaa61af86a4ab7` | `G * 49` | B |
-| `5c879214cf2789ce4728d5de9d9cbc16` | `R * 49` | B |
-| `c4de041dda84841306f1f2921c995c89`, `7a83011fface8f01eca0b3604fb22f5a`, `710036fa5d9aaddd90279f934e1c7275`, `0a1b584d6a258c6dc25610e3289d5406`, `ef5c0a58695ab51ed3bd2e44d1ea0c91` | `G * 39.1904` | B |
-| `2283f987591d17d65f60db32222736bb` | `R * 39.1904` | B |
-| `d8de6701c66b7caece3b70e3555b198b` | `R * 49` | B |
-
-Additional audited vehicle families prove these direct operations:
-
-| Vehicle family | Exact direct operation | Specular intensity |
-|---|---|---|
-| HGH dropship | `G * 98`, with one `G * 49` variant | B |
-| HGH fighter | `G * 24.5` | B |
-| ISA Intruder | `R * 49` | B |
-| HGH AAPC | `R * 49` plus the shared tank-template variants above | B |
-| ISA AAPC | `R * 49` and one `G * 49` ramp variant | B |
-| ISA buggy | `R * 49` | B |
-| ISA exoskeleton | `G * 49` | B |
-| HGH ATAC | `R * 6.125` | B |
-| HGH cruiser | one direct `G * 12.25` variant | B |
-
-Blender receives the intensity channel through **Specular IOR Level**. The
-game's Blinn-Phong-style power is approximated as Principled roughness:
+The engine lights with `intensity * dot(N, H) ^ (4 * power)`, where
+`power = 2 ^ (10.5 * gloss)`. A Principled BSDF has the same lobe width and
+the same energy at normal incidence with:
 
 ```text
-roughness = sqrt(2 / (encoded_power * power_scale + 2))
+p = 2 ^ (10.5 * gloss)
+roughness = (2 / (4p + 2)) ^ 0.25
+specular_ior_level = clamp(100 * intensity / (4p + 2))
 ```
 
-The relevant HGH dropship, character, and layered tank profiles also identify
-a shared response/IBL lookup (`inSampler2`, or `inSampler3` for HGH tracks).
-That lighting lookup is preserved only as labeled metadata; the Principled
-preview does not attempt to reproduce the deferred IBL pass.
+In most vehicle and character materials, one packed texture stores the gloss
+in red or green and the intensity in green or blue. The measured channels are
+used; no channel order is assumed.
 
-### Audited vehicle shader coverage
+### Tangent-space normals
 
-The representative retail audit plus the focused HGH Fighter audit decoded
-60 exact fragment-shader identities across ten vehicle roots. Forty-four
-match exact preview profiles, including shared tank-template profiles used by
-the AAPCs. The counts below describe those audited roots, not a claim that
-every level-specific vehicle variant is covered.
+The shaders build the tangent basis from the diffuse UV pair and do not negate
+green. The default mesh import stores `1 - v`, which reverses the Y direction
+of Blender's tangent basis, so the material inverts the measured Y slope.
+Disabling **Flip UV V** also disables that compensation.
 
-| Vehicle | Exact profiles / audited shaders | Connected preview data | Deliberately retained without approximation |
-|---|---:|---|---|
-| HGH dropship | 5 / 6 | Four normals; four direct packed-power/intensity paths | Five IBL inputs; nonlinear material arithmetic on one profile; auxiliary ramp shader unmatched |
-| HGH fighter | 2 / 2 | Two `G * 24.5` packed paths; squared vertex-RGB emission on the intact model | Nonlinear packed red response |
-| ISA Intruder | 3 / 3 | Three normals, three `base * secondary` layers, three `R * 49` packed paths | Two detail normals |
-| HGH AAPC | 6 / 11 | Three normals, three secondary color layers, four direct packed paths | Two detail normals; response-modulated and specialized parallax variants |
-| ISA AAPC | 9 / 13 | Seven normals and six direct packed paths | Four detail normals; three mask/response-modulated material paths |
-| ISA buggy | 7 / 13 | Four normals, two secondary color layers, seven `R * 49` packed paths | Two detail normals; six specialized mask/response variants unmatched |
-| ISA exoskeleton | 3 / 4 | Two normals, two secondary color layers, two `G * 49` packed paths | Two detail normals; one response-modulated material path |
-| HGH ATAC | 1 / 1 | One normal and one `R * 6.125` packed path | None in the audited material |
-| HGH cruiser | 4 / 5 | Four normals; one `G * 12.25` packed path | Three mask/material paths, two IBL inputs, and one specialized shader unmatched |
-| ISA cruiser | 4 / 4 | Three layered normals; all four verified albedos | Three detail normals, packed mask arithmetic, and three IBL inputs |
+An image that supplies a normal map is always loaded as Non-Color data, even
+where the texture resource is marked sRGB. The importer records
+`kz2_color_space_override = "normal map"` on it.
 
-For the "retained" cases, the sampler node receives a semantic label and the
-correct Non-Color interpretation when it is data, but remains disconnected
-from Principled roughness, normal, or emission. In particular, a familiar
-constant such as `49` or `98` is not enough to justify a direct graph when the
-shader first multiplies the packed channel by a mask, response lookup, base
-color, or angular term.
+### Render states
 
-The intact fighter's skinned profile also reproduces its localized source
-prelighting:
+| Source state | Blender |
+|---|---|
+| Write | Opaque surface, dithered render method |
+| Alpha blend | Principled alpha |
+| Premultiplied alpha blend | Emission plus a transparent background |
+| Add, alpha add | Emission plus an unchanged background |
+| Multiply, subtract | Transparent BSDF tinted by the shader color |
+| Cull mode clockwise | Backface culling |
 
-```text
-emission = KZ2Color.rgb * KZ2Color.rgb
-```
+A shader that does not react to light becomes emission only, and the material
+is marked `kz2_unlit`. The small ambient term in many lit shaders is left out,
+because the lights of the Blender scene replace it.
 
-Only five retail fighter vertices carry a nonzero contribution. The static
-wing and nose profile shares the diffuse and packed-material fragment path
-but does not add vertex emission.
+Some decals consist of two techniques: one that blends the color and one that
+blends the normal. Only the first is imported.
 
-### Audited character shader coverage
+### Corinth River/The New Sun sky
 
-The representative character audit covered 193 materials from 33 distinct
-`SoldierResource` roots. Their 187 profile lookups reduce to 109 exact shader
-identities. Every identity is guarded by the complete compiled-shader hash,
-shader object ID, ordered sampler signature, ordered variable signature, and
-technique index.
+Most sky meshes are ordinary measured materials. One shader blends eight
+textures with a threshold and does not fit the general model. It has a
+hand-built node graph in
+[new_sun_sky.py](../io_scene_killzone2/new_sun_sky.py), which is selected by
+the shader object ID.
 
-| Shader family | Exact identities | Connected preview data | Deliberately retained without approximation |
-|---|---:|---|---|
-| Standard deferred | 50 | Base color and tangent normal; four previously proven direct packed-specular paths | Other packed material and IBL inputs |
-| Skin deferred | 12 | Base color and primary tangent normal | Detail/wrinkle normal, four mask/response inputs, and response ramp |
-| Layered cloth/armor | 9 | Base color and primary tangent normal | Detail normal, blend mask, packed material, and IBL |
-| Compact normal | 5 | Base color and tangent normal | Packed material |
-| Alpha-tested color | 11 | Base color and proven opacity role | Remaining alpha-test threshold/render-state behavior |
-| Compact material | 4 | Base color | Packed material and IBL |
-| Packed-normal deferred | 4 | Base color | Three A/G normals, one XY normal, packed material, and IBL |
-| Color-only | 3 | Base color | None |
-| Hair deferred | 2 | Base color, opacity role, and tangent normal | Complete hair-lighting response |
-| Specialized deferred | 2 | Base color and tangent normal | Packed material and IBL |
-| One-off families | 7 | Proven base colors and one secondary-color multiply where applicable | Eye/color modulation, response data, IBL, and constant-output behavior |
+That graph reproduces the two layers, two differently positioned samples of
+`inSampler1`, the vertex-color modulation, and the final threshold opacity.
+The source vertex program exposes ten animated `place2dTexture` offsets.
+Blender shows their decoded zero-offset defaults; the runtime animation of
+those offsets is not imported.
 
-The A/G and XY packed-normal families are not routed through Blender's RGB
-Normal Map node. Their shader programs reconstruct missing components from
-specific channels; until that reconstruction is represented explicitly,
-connecting the stored RGB values would be visibly wrong. The source nodes
-therefore remain labeled, unconnected, and Non-Color.
-
-Some ISA character roots resolve textures through shared CORE files whose
-later object-local allocation-list encoding is not yet framed. The production
-parser still fails closed on those files; no audit-only tolerant fallback is
-shipped. Exact profile matching was validated against the captured retail
-shader lookups, while end-to-end Blender validation remains limited to
-character roots whose dependencies parse normally.
-
-### Tank track color layers
-
-Both tank track programs sample `inSampler0` with `DiffuseUV` and
-`inSampler1` with source `UV0`, then multiply the decoded colors. Their exact
-profiles reproduce that operation with a Blender Multiply node before the
-Principled base-color input. The secondary color sampler is not a damaged
-track state.
+Vertex colors are imported as a `FLOAT_COLOR` corner attribute named
+`KZ2Color`. Meshes without that stream receive no synthetic color data.
 
 ### Packed lightmaps
 
@@ -629,26 +584,30 @@ indirect_rgb = 4 * (r*r, g*g, b*b)
 sun_occlusion = saturate(sun)
 ```
 
-This decode and its Blender node-group output are **retail-validated**. Adding
-the indirect term through Blender emission is a preview approximation; it is
-not a claim of complete equivalence with the original deferred renderer.
+The shader samples the atlas at `(u, 1 - v)` of `uv * scale + offset`, where
+`LMUVShift` supplies scale and offset for each placement.
+
+This decode and its Blender node-group output are **retail-validated**. The
+importer adds `albedo * indirect_rgb` as emission. The sun occlusion is not
+connected, because imported sun lights cast their own shadows.
+
+Placements usually differ only in their lightmap rectangle. The rectangle is
+therefore stored on the object, in `kz2_lightmap_scale` and
+`kz2_lightmap_offset`, and the material reads it with Attribute nodes. All
+placements that use the same textures share one material.
 
 ## Known gaps
 
-- Stream flags, the declaration tail byte, index-array header bytes, primitive
-  flags, mesh prefix bytes, and many resource tails remain unknown/raw.
+- Stream flags, the declaration tail byte, index-array header bytes, and
+  primitive flags remain unknown/raw.
 - Only 16-bit triangle lists are supported.
-- The original runtime meanings of skin-info type 0/1 and the 19-byte skinned
-  mesh field are unknown.
+- The original runtime meaning of skin-info types 0 and 1 is unknown.
 - LOD distance semantics and switch-selection behavior are unproven.
-- Cubemap face semantics and basis conversion are not mapped.
+- Cubemap face semantics and basis conversion are not mapped, so light-probe
+  and reflection terms are not reproduced.
 - Unknown texture formats are retained but not decoded.
-- Compiled `SHO` programs are not generally decompiled into Blender graphs.
-  Exact profiles cover only identified shaders; the generic base-color path
-  is deliberately labeled as a heuristic.
-- Normal-map signs and packed material channels remain unknown outside the
-  exact profiles above. The audited complex vehicle and character variants
-  intentionally retain their masks without converting them to roughness.
-  Character A/G and XY packed-normal reconstruction, detail-normal
-  composition, ramps, emissive behavior, IBL, and other secondary blend
-  arithmetic remain profile-specific research topics.
+- Only the first technique of an effect is previewed.
+- Texture animation, soft-particle fading, and other view-dependent terms use
+  one neutral state.
+- Material terms that mix textures in a way that is not a product are shown as
+  `approximate`.

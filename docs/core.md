@@ -104,8 +104,9 @@ standard UUID byte order.
 
 An allocation list is a compact count followed by five compact signed scalars
 per record. The parser retains all five values but does not assign general
-semantics. One specialized destructibility heuristic uses the first value;
-see [Levels and entities](./levels-entities.md).
+semantics. The first value is the byte size of an array in memory; the search
+for humanoid body variants uses it, see
+[Levels and entities](./levels-entities.md#humanoid-body-variants).
 
 ## String banks
 
@@ -148,13 +149,14 @@ Retail level COREs also contain objects whose metadata payload size is zero
 even though bytes immediately follow their allocation lists. Their length is
 defined only by the reflected type's serializer. The importer calls these
 **direct objects** and supports exactly the registered retail set listed in
-[Levels and entities](./levels-entities.md). An unregistered zero-sized direct
-serializer fails closed when direct parsing is enabled because guessing its
-length would misalign every following object.
+[Levels and entities](./levels-entities.md). A CORE with an unregistered
+zero-sized type is rejected, because guessing its length would misalign every
+following object.
 
-Direct parsing is automatically enabled when all zero-sized types in a CORE
-belong to the registered level set. It can also be requested explicitly by
-the pure-Python caller.
+Shared character, weapon, and default asset COREs contain direct objects too.
+Earlier versions decoded direct objects only when a CORE held nothing but
+level types, so those files appeared to have invalid allocation lists later
+on. All 1,268 physical COREs in the retail archive are framed now.
 
 Any bytes remaining after all framed objects are recorded as top-level
 trailing bytes rather than silently attributed to the final object.

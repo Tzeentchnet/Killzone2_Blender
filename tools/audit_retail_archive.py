@@ -32,9 +32,6 @@ from io_scene_killzone2.kz2_assets.errors import (  # noqa: E402
     FormatError,
     Kz2AssetError,
 )
-from io_scene_killzone2.kz2_assets.level import (  # noqa: E402
-    LEVEL_DIRECT_TYPES,
-)
 from io_scene_killzone2.kz2_assets.model import (  # noqa: E402
     SkeletonAnimation,
     SkinnedMesh,
@@ -44,7 +41,7 @@ from io_scene_killzone2.kz2_assets.psarc import (  # noqa: E402
     PsarcEntry,
 )
 
-REPORT_VERSION = 1
+REPORT_VERSION = 2
 SAMPLE_LIMIT = 25
 LINEAR_TRACK_TYPES = (
     "AnimationTrackLinearFQuat",
@@ -94,7 +91,6 @@ class ArchiveAuditor:
         self.unsupported_type_counts: Counter[str] = Counter()
         self.zero_payload_type_counts: Counter[str] = Counter()
         self.direct_type_counts: Counter[str] = Counter()
-        self.unparsed_direct_type_counts: Counter[str] = Counter()
         self.track_size_counts: dict[str, Counter[int]] = {
             type_name: Counter() for type_name in LINEAR_TRACK_TYPES
         }
@@ -164,9 +160,6 @@ class ArchiveAuditor:
                 ),
                 "direct_type_counts": _counter_document(
                     self.direct_type_counts
-                ),
-                "unparsed_direct_type_counts": _counter_document(
-                    self.unparsed_direct_type_counts
                 ),
                 "unique_nonzero_object_ids": len(self.object_ids),
                 "duplicate_object_id_definitions": (
@@ -265,33 +258,8 @@ class ArchiveAuditor:
                     record.type_name,
                     record.data_size,
                 )
-            if (
-                record.payload_size == 0
-                and record.type_name in LEVEL_DIRECT_TYPES
-            ):
-                if record.direct_value is None:
-                    self.unparsed_direct_type_counts[record.type_name] += 1
-                else:
-                    self.direct_type_counts[record.type_name] += 1
-
-        unparsed_direct_types = sorted(
-            {
-                record.type_name
-                for record in core.objects
-                if record.payload_size == 0
-                and record.type_name in LEVEL_DIRECT_TYPES
-                and record.direct_value is None
-            }
-        )
-        if unparsed_direct_types:
-            self.issues.append(
-                AuditIssue(
-                    stage="framing",
-                    path=path,
-                    message="known direct serializers were not decoded",
-                    observed=repr(unparsed_direct_types),
-                )
-            )
+            if record.direct_value is not None:
+                self.direct_type_counts[record.type_name] += 1
 
         decoder = CoreDecoder(core)
         for record in core.objects:

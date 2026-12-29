@@ -56,7 +56,7 @@ def synthetic_animation_graph_core() -> bytes:
             + bytes((0,))
             + b"direction-tail"
         ),
-        b"",
+        b"clip",
     )
 
     data = bytearray(CORE_SIGNATURE)

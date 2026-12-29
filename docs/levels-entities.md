@@ -10,9 +10,9 @@ type-specific serializer emits bytes inline. Direct objects cannot be skipped
 without knowing their exact serializer because there is no generic byte
 length.
 
-The importer frames all 44 direct types observed in the supported retail
-profile. Only static render placements and mesh-backed entity placeholders
-currently become specialized Blender scene objects. The other types remain
+The importer frames all 52 direct types that occur in the supported retail
+archive. Static render placements, mesh-backed entity placeholders, and omni,
+spot, and sun lights become Blender scene objects. The other types remain
 typed metadata.
 
 ## Level catalog discovery
@@ -93,7 +93,8 @@ A world node is:
 1. parent object reference;
 2. 16 finite `f32` values interpreted as a row-major 4x4 orientation matrix.
 
-A geometry object extends it with 12 raw drawable-state bytes.
+A geometry object extends it with 12 bytes: the drawable cull flags (`u32`),
+the LOD distance scale (`f32`), and the LOD distance bias (`f32`).
 
 Retail map transforms are treated as Z-up XYZ and passed to Blender without an
 axis rotation. The optional legacy `(x, y, z) -> (x, -z, y)` conversion is a
@@ -134,14 +135,16 @@ The serializer contains:
 3. flags `u8`;
 4. static-model reference;
 5. mesh hierarchy shader overrides;
-6. eight raw tail bytes.
+6. the mesh-instance tree size and the drawable-set setup size, as two `u32`
+   values that are kept raw.
 
 The model reference can resolve locally or through the source PSARC. Repeated
 placements may share Blender mesh datablocks while keeping object-linked
 material overrides. Overrides with the same base effect, resolved textures,
 sampler state, and variable bytes share one Blender material even when they
-come from different CORE sections. Distinct lightmaps or `LMUVShift` values
-remain separate.
+come from different CORE sections. Distinct lightmap textures remain separate
+materials. The `LMUVShift` rectangle does not need its own material, because
+the importer stores it on the object.
 
 The first occurrence of a static placement hierarchy remains a normal set of
 mesh children. When a second placement resolves to the same mesh datablocks,
@@ -171,13 +174,27 @@ The serializer contains:
 
 The class/name pair identifies a buffered `EntityResource` or one of the
 profile-validated resource subclasses, such as `SoldierResource` or
-`TurretResource`. Resolution first uses exact definitions in the current
-CORE, then same-level definitions, then a unique shared base-lump definition,
-then a globally unique definition. Ambiguity remains an explicit warning; the
-importer does not choose an arbitrary same-name object.
+`TurretResource`. An exact definition in the current CORE wins. Otherwise the
+pair can have many definitions, because optimized lumps repeat shared entities
+under new object IDs. The importer then follows the way the game loads lumps
+and takes the first group that has a definition:
 
-The scope and shared-lump preference are **resolution policy**, not serialized
-priority metadata.
+1. lumps of the same level section;
+2. the `section_shared` lumps of the same level;
+3. other lumps of the same level;
+4. the entity's own `assets_description` lump;
+5. the default asset lumps of the same game mode, `DefaultSP` or `DefaultMP`,
+   and `DefaultShared`;
+6. shared base lumps of other levels;
+7. all remaining definitions.
+
+If the group holds different objects, the placement is ambiguous. It stays an
+explicit warning and a diagnostic empty; the importer does not choose an
+arbitrary object. That applies to 24 of the 30,485 placements in the retail
+levels. About 7,800 placements name a resource without a model, such as cover
+areas, sounds, and damage volumes.
+
+This order is **resolution policy**, not serialized priority metadata.
 
 During level imports, each resolved entity resource is built once in an
 unlinked template collection. Every `EntityPlaceHolder` remains a separate
@@ -188,8 +205,51 @@ fully editable object hierarchies rather than collection instances.
 
 `LinkedObjects` are direct scene-object references. Retail samples commonly
 point to `OmniLight` and `SpotLight` records. They are retained as placement
-metadata and are not treated as child entity transforms; direct lights need
-their own Blender adapter.
+metadata and are not treated as child entity transforms. The lights themselves
+are imported from their own records.
+
+### `OmniLight`, `SpotLight`, and `SunLight`
+
+All three records start with the same light base:
+
+1. geometry object;
+2. instance name and name-is-identifier `u8`;
+3. lit flag, falloff type, and influence accuracy;
+4. light-resource reference;
+5. diffuse color (`u8[4]`) and intensity (`f32`);
+6. emit-diffuse, emit-specular, and cast-shadows flags;
+7. corona reference.
+
+Omni and spot lights continue with shadow-map settings. Then follow the fields
+of each type:
+
+| Type | Fields |
+|---|---|
+| `OmniLight` | Fade ratio, radius, shadow cone and hotspot angle |
+| `SpotLight` | Cone and hotspot angle, near and far range, depth-fade ratio, projector texture |
+| `SunLight` | Near and far range, filter size, cascade count, raw cascade settings |
+
+The retail light programs establish the attenuation:
+
+- An omni light has only a smoothstep fade from `radius * fade_ratio` to
+  `radius`. It does not fall off with distance before that.
+- A spot light divides by 1, by the distance, or by its square, depending on
+  the falloff type. A smoothstep between the cosines of the cone and the
+  hotspot softens the edge.
+- A sun light is not attenuated.
+
+Blender lights always fall off with the square of the distance. The imported
+power equals the game's at one distance: half the radius for omni lights, and
+the geometric mean of near and far range for spot lights. It is an
+approximation closer to the light and farther away. The original values are
+stored on the light object in `kz2_light_*` properties, together with the ID
+of the projector texture, which Blender does not reproduce.
+
+Lights whose lit flag says that they exist only in the lightmaps are imported
+hidden. The **Level Lights** option turns all lights off.
+
+Two points are assumptions: that the diffuse bytes are linear color, and that
+falloff types 1 and 2 are the linear and the square term.
 
 ## Registered direct serializers
 
@@ -230,9 +290,11 @@ Blender collision or rigid-body data.
 - `ReverbZone`
 - `Occluder`
 - `RenderZone`
-- `OmniLight`
-- `SpotLight`
-- `SunLight`
+- `OmniLight` - Blender point light.
+- `SpotLight` - Blender spot light.
+- `SunLight` - Blender sun light.
+- `LightingSetup`
+- `LightingSetupSet`
 - `WindBox`
 - `Camera`
 - `AIAtmosphereBox`
@@ -253,6 +315,8 @@ decoded where known. Many fixed-size field groups remain deliberately named
 - `AIArea`
 - `AIWaypointBufferManager`
 - `AILinkTypeInfoSpecialObject`
+- `LeanAndPeekAction`
+- `LeanAndPeekPosition`
 
 The parser knows the order and byte width of arrays/references required to
 frame these records. It does not claim semantic decoding of waypoint cell,
@@ -261,8 +325,12 @@ neighbor, area, radius, or link payload bytes.
 ### Script, resource, and motion records
 
 - `GameScript`
+- `CoreScript`
 - `WeakResourceReference`
 - `BlendExpression`
+- `PhonemeChannel`
+- `GlobalDamageModifier`
+- `LevelAssetInfo`
 - `AnimationMotionCurve`
 - `AnimationMotionDirectional`
 - `LumpOptimizationSettingsGame`
@@ -270,13 +338,13 @@ neighbor, area, radius, or link payload bytes.
 Motion arrays are framed but are distinct from the `EA02` skeleton animation
 decoder.
 
-## Embedded `GameScript` chunks
+## Embedded script chunks
 
-`GameScript` begins with a small CORE/game wrapper containing bytes and
-compact scalars of unknown meaning. Padding to a four-byte boundary must be
-zero. An optional zero `u32` may follow.
+`GameScript` and `CoreScript` begin with the script name, a name-is-identifier
+flag, two bytes of unknown meaning, and the length of the optional source
+text. The compiled chunk follows after padding to a four-byte boundary.
 
-The next 12 bytes must be:
+Its first 12 bytes must be:
 
 ```text
 1B 4C 75 61 51 00 00 04 04 04 04 00
@@ -402,44 +470,59 @@ is rejected as ambiguous instead of guessing. When several actual variants
 are present, Blender currently imports the first/default variant and reports
 that selection in the import warnings.
 
-### State-based destructibility heuristic
+### State-based destructibility
 
-`StateBasedDestructibilityResource` is the clearest intentional format
-heuristic in this area. Three observed candidate layouts are tried:
+The reflection data in the executable gives the exact layout of
+`StateBasedDestructibilityResource`. After the resource prefix, the base class
+`DestructibilityResource` stores:
 
-| Candidate | Header bytes before count | Bytes before each part reference | Bytes after each reference |
-|---:|---:|---:|---:|
-| 1 | 90 | 86 | 2 |
-| 2 | 91 | 87 | 2 |
-| 3 | 103 | 87 | 2 |
+| Encoding | Field |
+|---|---|
+| `bool` | Invulnerable |
+| `f32[2]` | Maximum and initial health |
+| references | Initial states |
+| references | Factions that cannot damage the object |
+| `bool[2]` | Can only be damaged by the player; remove when dead |
+| `f32` | Removal delay |
+| `bool` | Kill children |
+| `i32` | Damage type for children |
+| `f32[4]` | Life time, damage tick time, damage per tick, self-destruct health |
+| strings | Bones whose position is locked |
+| `bool` | Use the old explosion behavior |
+| `f32[3]` | Fall-damage, explosion, and light range |
+| string | Target signal |
+| `f32[7]` | Limits for received and applied damage and impulses |
+| `bool[9]` | Accepted damage types |
 
-If the object's first allocation list has a positive first field divisible by
-144, the largest such quotient is treated as an expected part count. A
-candidate is rejected when its count differs or a local reference does not
-target `DestructibilityPartStateResource`.
+"References" and "strings" are arrays with a compact count.
 
-The per-part prefix contains the RTTI-defined ID, enabled flag, health,
-entity-damage multiplier, damage-pass-on array, bone name, humanoid hit
-location, local matrix, and optional random-local-matrix reference. The
-importer validates that structure and retains the original bytes while
-exposing the ID, enabled flag, bone name, and local matrix. It also decodes
-the state offset matrix and lock-position flag.
+The compact part count follows. Each part stores:
+
+| Encoding | Field |
+|---|---|
+| `i32` | Part ID |
+| `bool` | Enabled |
+| `f32[2]` | Health and entity-damage multiplier |
+| array of `i32`, `f32` | Parts that receive passed-on damage, with a factor |
+| string | Bone name |
+| `i32` | Humanoid hit location |
+| `f32[16]` | Local matrix |
+| reference | Random local matrix |
+| reference | Initial `DestructibilityPartStateResource` |
+| `bool` | Light slot |
+| strings | Shader variables that receive the light color |
+
+The constraints, animations, collision mapping, death timeline, default damage
+part, and part-mesh replacements that come after the parts are kept as raw
+trailing bytes.
+
+All 4,103 destructibility resources in the retail archive follow this layout,
+and all 9,971 parts match the counts in the allocation records. Earlier
+versions tried three fixed header sizes, which rejected 64 resources.
 
 Blender follows the initial configuration by importing only enabled
 part-state model references. Disabled damage fragments, such as blood sheets,
 are retained as decoded metadata but are not added to the visible entity.
-
-Among surviving candidates, the importer prefers:
-
-1. the most non-null part references;
-2. then the largest part count;
-3. then the earliest candidate above.
-
-If none survive, the remaining bytes are preserved and
-`part_states_complete` is false. This strategy is **heuristic**, despite being
-validated on known shifted retail layouts. The 144-byte allocation unit and
-per-part fields are RTTI-backed; the internal meaning of the resource header
-and some trailing state fields has not been proven.
 
 ### Staged creation actions
 
@@ -488,8 +571,9 @@ Currently:
 - `StaticMeshInstance` creates placed environment geometry when its resources
   resolve.
 - `EntityPlaceHolder` creates imported props or visible diagnostic empties.
+- `OmniLight`, `SpotLight`, and `SunLight` create Blender lights.
 - Shader overrides can provide per-instance lightmaps and variables.
-- Collision, physics, particles, lights, zones, portals, cameras, audio,
+- Collision, physics, particles, coronas, zones, portals, cameras, audio,
   scripts, and AI/navigation records remain metadata.
 
 ## Known gaps
@@ -502,15 +586,13 @@ Currently:
 - Complete gameplay dependency graphs and behaviors are not decoded. The
   typed create/multi/probability subset is evaluated only for bounded local
   creation trees.
-- Destructibility selection uses the explicit candidate heuristic documented
-  above.
 - Humanoid imports currently select the first/default body variant rather
   than exposing variant selection in the UI.
 - Destructible-part detachment, shot-off transitions, and dynamic physics are
   not reproduced; Blender imports the initial bone-attached state or hidden
   staged debris where a supported creation tree is present.
-- Only static render placements and mesh-backed entity placeholders have
-  specialized Blender adapters.
+- Only static render placements, mesh-backed entity placeholders, and lights
+  have specialized Blender adapters.
 - `GameScript` is structurally parsed but not disassembled or executed.
 - Path movers, timelines, and scripted flight paths are retained or ignored
   according to their existing metadata support and are not reconstructed.

@@ -68,18 +68,8 @@ class CoreFile:
     _opaque_id_index: dict[bytes, int] = field(default_factory=dict, repr=False)
 
     @classmethod
-    def from_path(
-        cls,
-        path: str | Path,
-        *,
-        parse_direct_objects: bool = False,
-    ) -> CoreFile:
-        source = str(path)
-        return cls.from_bytes(
-            Path(path).read_bytes(),
-            source=source,
-            parse_direct_objects=parse_direct_objects,
-        )
+    def from_path(cls, path: str | Path) -> CoreFile:
+        return cls.from_bytes(Path(path).read_bytes(), source=str(path))
 
     @classmethod
     def from_bytes(
@@ -87,7 +77,6 @@ class CoreFile:
         data: bytes,
         *,
         source: str = "<memory>",
-        parse_direct_objects: bool = False,
     ) -> CoreFile:
         view = memoryview(data)
         reader = BinaryReader(view, source=source)
@@ -182,15 +171,25 @@ class CoreFile:
             obj.opaque_id: obj.index for obj in objects if obj.opaque_id != bytes(16)
         }
 
-        from .level import LEVEL_DIRECT_TYPES, parse_direct_object
+        from .level import DIRECT_OBJECT_TYPES, parse_direct_object
 
-        zero_sized_types = {
-            obj.type_name for obj in objects if obj.payload_size == 0
-        }
-        has_level_direct_objects = bool(zero_sized_types) and (
-            zero_sized_types <= LEVEL_DIRECT_TYPES
+        # A zero payload size means "the serializer decides", not "no bytes".
+        # Guessing the length of an unregistered type would silently move every
+        # later object, so refuse the whole file instead.
+        unregistered = sorted(
+            {
+                obj.type_name
+                for obj in objects
+                if obj.payload_size == 0
+                and obj.type_name not in DIRECT_OBJECT_TYPES
+            }
         )
-        decode_direct_objects = parse_direct_objects or has_level_direct_objects
+        if unregistered:
+            reader.fail(
+                "unsupported zero-sized direct serializer",
+                expected="registered direct types",
+                observed=", ".join(unregistered),
+            )
 
         for obj in objects:
             first = _read_allocation_list(reader)
@@ -199,7 +198,7 @@ class CoreFile:
             obj.payload_offset = reader.position
             if obj.payload_size:
                 reader.skip(obj.payload_size)
-            elif decode_direct_objects:
+            else:
                 obj.direct_value = parse_direct_object(parsed, obj, reader)
                 obj.direct_size = reader.position - obj.payload_offset
 

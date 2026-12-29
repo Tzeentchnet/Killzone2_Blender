@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import os
+import re
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
@@ -60,12 +62,15 @@ _LOG = logging.getLogger(__name__)
 _ADDON_ID = __package__
 _NO_ITEMS = "__NONE__"
 _ENTITY_PAGE_SIZE = 12
+_REPORTED_WARNINGS = 10
+_IMPORT_REPORT_NAME = "KZ2 Import Report"
 _PERSISTENT_STATE_VERSION = 1
 _PERSISTENT_DIRECTORY = "io_scene_killzone2"
 _PERSISTENT_STATE_FILENAME = "state-v1.json"
 _PERSISTENT_CATALOG_FILENAME = (
     f"asset-catalog-v{ENTITY_ASSET_CACHE_VERSION}.json"
 )
+_ANY_CATALOG_FILENAME = re.compile(r"asset-catalog-v\d+\.json")
 _BUNDLED_CACHE_DIRECTORY = Path(__file__).with_name("default_cache")
 _BUNDLED_CATALOG_PATH = _BUNDLED_CACHE_DIRECTORY / "asset-catalog.json"
 _BUNDLED_RESOURCE_INDEX_PATH = (
@@ -400,6 +405,9 @@ def _load_persistent_state() -> tuple[str, EntityAssetCatalog | None]:
     if not catalog_file:
         return source_path, None
     if catalog_file != _PERSISTENT_CATALOG_FILENAME:
+        if _ANY_CATALOG_FILENAME.fullmatch(catalog_file):
+            _LOG.info("Ignoring asset catalog of another version: %s", catalog_file)
+            return source_path, None
         raise FormatError(
             "persistent Killzone 2 asset catalog filename is invalid",
             source=str(state_path),
@@ -588,28 +596,45 @@ def _report_import_result(
     operator: Operator,
     result: ImportResult,
 ) -> None:
-    for warning in result.warnings[:10]:
+    warnings = _merged_warnings(result.warnings)
+    for warning in warnings[:_REPORTED_WARNINGS]:
         _LOG.warning("%s", warning)
         operator.report({"WARNING"}, warning)
-    if len(result.warnings) > 10:
-        _LOG.warning(
-            "%d additional warnings were omitted",
-            len(result.warnings) - 10,
+    omitted = len(warnings) - _REPORTED_WARNINGS
+    if omitted > 0:
+        _write_import_report(warnings)
+        message = (
+            f"{omitted} more warnings are in the text block "
+            f"'{_IMPORT_REPORT_NAME}'"
         )
-        operator.report(
-            {"WARNING"},
-            f"{len(result.warnings) - 10} additional warnings were omitted",
-        )
+        _LOG.warning("%s", message)
+        operator.report({"WARNING"}, message)
     operator.report(
         {"INFO"},
         (
             f"Imported {result.meshes} meshes, {result.armatures} armatures, "
             f"{result.level_instances} level instances, "
             f"{result.entity_instances} entity placements, "
+            f"{result.lights} lights, "
             f"{result.materials} materials, {result.images} images, and "
             f"{result.actions} actions"
         ),
     )
+
+
+def _merged_warnings(warnings: list[str]) -> list[str]:
+    """Merge warnings that a map repeats for each placement of one resource."""
+    return [
+        warning if count == 1 else f"{warning} ({count} times)"
+        for warning, count in Counter(warnings).items()
+    ]
+
+
+def _write_import_report(warnings: list[str]) -> None:
+    text = bpy.data.texts.get(_IMPORT_REPORT_NAME)
+    if text is None:
+        text = bpy.data.texts.new(_IMPORT_REPORT_NAME)
+    text.from_string("\n".join(warnings) + "\n")
 
 
 class KZ2_AddonPreferences(AddonPreferences):
@@ -883,6 +908,11 @@ class IMPORT_SCENE_OT_killzone2_core(Operator, ImportHelper):
         ),
         default=True,
     )
+    import_level_lights: BoolProperty(  # type: ignore[valid-type]
+        name="Level Lights",
+        description="Import placed omni, spot, and sun lights",
+        default=True,
+    )
     convert_map_axes: BoolProperty(  # type: ignore[valid-type]
         name="Legacy Y-Up Map Conversion",
         description=(
@@ -931,6 +961,9 @@ class IMPORT_SCENE_OT_killzone2_core(Operator, ImportHelper):
             body.prop(self, "import_animations")
             body.prop(self, "import_materials")
             body.prop(self, "import_level_objects")
+            lights = body.row()
+            lights.enabled = self.import_level_objects
+            lights.prop(self, "import_level_lights")
 
         header, body = layout.panel("KZ2_import_transform", default_closed=False)
         header.label(text="Transform")
@@ -1026,6 +1059,7 @@ class IMPORT_SCENE_OT_killzone2_core(Operator, ImportHelper):
                 import_animations=self.import_animations,
                 import_materials=self.import_materials,
                 import_level_objects=self.import_level_objects,
+                import_level_lights=self.import_level_lights,
                 convert_map_axes=self.convert_map_axes,
                 source_psarc=source_psarc,
                 resource_index_path=resource_index_path,
@@ -1057,6 +1091,7 @@ def _merge_import_results(target: ImportResult, source: ImportResult) -> None:
     target.meshes += source.meshes
     target.level_instances += source.level_instances
     target.entity_instances += source.entity_instances
+    target.lights += source.lights
     target.armatures += source.armatures
     target.actions += source.actions
     target.materials += source.materials
@@ -1233,6 +1268,7 @@ class KZ2_OT_import_level(Operator):
                 import_animations=False,
                 import_materials=context.scene.kz2_level_materials,
                 import_level_entities=context.scene.kz2_level_entities,
+                import_level_lights=context.scene.kz2_level_lights,
                 include_skybox=context.scene.kz2_level_skybox,
                 source_psarc=catalog.source_path,
                 resource_index_path=catalog.resource_index_path,
@@ -1410,6 +1446,7 @@ class KZ2_PT_tools(Panel):
                 level_box.separator()
                 level_box.prop(context.scene, "kz2_level_materials")
                 level_box.prop(context.scene, "kz2_level_entities")
+                level_box.prop(context.scene, "kz2_level_lights")
                 level_box.prop(context.scene, "kz2_level_skybox")
                 level_box.prop(context.scene, "kz2_level_flip_uv_v")
                 level_box.prop(context.scene, "kz2_level_scale")
@@ -1427,7 +1464,7 @@ class KZ2_PT_tools(Panel):
                 )
                 selected.section_index = selected_section
                 level_box.label(
-                    text="Entire maps can take several minutes to import.",
+                    text="Entire maps can take a minute or more to import.",
                     icon="INFO",
                 )
 
@@ -1629,6 +1666,14 @@ def register() -> None:
         ),
         default=True,
     )
+    bpy.types.Scene.kz2_level_lights = BoolProperty(
+        name="Lights",
+        description=(
+            "Import placed omni, spot, and sun lights with converted "
+            "Blender power"
+        ),
+        default=True,
+    )
     bpy.types.Scene.kz2_level_skybox = BoolProperty(
         name="Skybox Geometry",
         description="Include dedicated skybox CORE geometry when present",
@@ -1728,6 +1773,7 @@ def unregister() -> None:
     del bpy.types.Scene.kz2_level_scale
     del bpy.types.Scene.kz2_level_flip_uv_v
     del bpy.types.Scene.kz2_level_skybox
+    del bpy.types.Scene.kz2_level_lights
     del bpy.types.Scene.kz2_level_entities
     del bpy.types.Scene.kz2_level_materials
     del bpy.types.Scene.kz2_level_section

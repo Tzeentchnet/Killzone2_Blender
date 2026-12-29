@@ -4,22 +4,19 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
-try:
-    import numpy as _numpy
-except ImportError:
-    _numpy = None  # type: ignore[assignment]
-
 from .import_materials import (
-    KZ2_VERTEX_COLOR_ATTRIBUTE,
     MaterialBuilder,
     MaterialBuilderCache,
+    MaterialOverride,
 )
 from .kz2_assets.animation_graph import animation_state_clip_names
 from .kz2_assets.core import CoreFile, CoreObject, CoreReference
@@ -31,11 +28,9 @@ from .kz2_assets.edge_animation import (
 from .kz2_assets.entities import ENTITY_RESOURCE_TYPES
 from .kz2_assets.errors import FormatError
 from .kz2_assets.geometry import (
-    blender_uv_pairs,
-    decode_semantic,
+    decode_semantic_array,
     read_resource_prefix,
     reconstruct_skin_position,
-    reconstruct_static_position,
 )
 from .kz2_assets.level import EntityPlaceHolder, StaticMeshInstance
 from .kz2_assets.level_catalog import CachedLevel
@@ -70,8 +65,15 @@ from .kz2_assets.model import (
 )
 from .kz2_assets.psarc import Psarc, PsarcEntry
 from .kz2_assets.resolver import PsarcResourceResolver, ResolvedResource
+from .level_lights import LEVEL_LIGHT_TYPES, LevelLight, create_level_light
+from .material_graph import (
+    DIFFUSE_UV_LAYER,
+    KZ2_VERTEX_COLOR_ATTRIBUTE,
+    uv_layer_name,
+)
 
 _LOG = logging.getLogger(__name__)
+_MAX_UV_LAYERS = 8
 _LINEAR_INTERPOLATION = (
     bpy.types.Keyframe.bl_rna.properties["interpolation"]
     .enum_items["LINEAR"]
@@ -94,6 +96,7 @@ class ImportOptions:
     import_materials: bool = True
     import_level_objects: bool = True
     import_level_entities: bool = True
+    import_level_lights: bool = True
     include_skybox: bool = True
     convert_map_axes: bool = False
     source_psarc: str = ""
@@ -105,6 +108,7 @@ class ImportResult:
     meshes: int = 0
     level_instances: int = 0
     entity_instances: int = 0
+    lights: int = 0
     armatures: int = 0
     actions: int = 0
     materials: int = 0
@@ -172,7 +176,7 @@ class _StaticInstanceRenderItem:
     primitive_index: int
     resource_type: str
     fake_shadow: bool
-    material_override: bpy.types.Material | None
+    material_override: MaterialOverride | None
 
 
 @dataclass(slots=True)
@@ -334,13 +338,16 @@ def import_core_file(
         if options.import_level_objects
         else []
     )
+    level_lights = _decoded_level_lights(decoder, options)
     _LOG.info(
         "Import plan: %d level placements, %d entity placements, "
-        "%d skeletons",
+        "%d lights, %d skeletons",
         len(level_instances),
         len(entity_placeholders),
+        len(level_lights),
         len(skeletons),
     )
+    result.lights = _create_level_lights(collection, level_lights, options)
     if level_instances:
         result.meshes += _create_level_static_instances(
             collection,
@@ -468,10 +475,11 @@ def import_core_file(
         result.materials = material_builder.materials_created
         result.images = material_builder.images_created
     _LOG.info(
-        "CORE import complete in %.1fs: %d meshes, %d armatures, "
-        "%d materials, %d images, %d actions, %d warnings",
+        "CORE import complete in %.1fs: %d meshes, %d lights, "
+        "%d armatures, %d materials, %d images, %d actions, %d warnings",
         time.perf_counter() - started,
         result.meshes,
+        result.lights,
         result.armatures,
         result.materials,
         result.images,
@@ -631,7 +639,8 @@ def import_psarc_level(
             if options.import_level_objects and options.import_level_entities
             else []
         )
-        if not level_instances and not entity_placeholders:
+        level_lights = _decoded_level_lights(decoder, options)
+        if not level_instances and not entity_placeholders and not level_lights:
             _LOG.info("Skipping CORE with no render placements: %s", path)
             continue
 
@@ -679,6 +688,11 @@ def import_psarc_level(
                 ]
             collection = shared_collection
 
+        result.lights += _create_level_lights(
+            collection,
+            level_lights,
+            options,
+        )
         if level_instances:
             result.meshes += _create_level_static_instances(
                 collection,
@@ -724,19 +738,22 @@ def import_psarc_level(
             f"{len(external_resolver.missing_names)} entity resource names "
             "were not found in the configured PSARC"
         )
-    if not result.level_instances and not result.entity_instances:
+    if not (
+        result.level_instances or result.entity_instances or result.lights
+    ):
         result.warnings.append(
             "The selected level data contained no supported render placements"
         )
     _LOG.info(
         "Level import complete in %.1fs: %d CORE entries, %d meshes, "
-        "%d static placements, %d entity placements, %d materials, "
-        "%d images, %d warnings",
+        "%d static placements, %d entity placements, %d lights, "
+        "%d materials, %d images, %d warnings",
         time.perf_counter() - started,
         total,
         result.meshes,
         result.level_instances,
         result.entity_instances,
+        result.lights,
         result.materials,
         result.images,
         len(result.warnings),
@@ -1388,6 +1405,42 @@ def _new_import_collection(
     return collection
 
 
+def _decoded_level_lights(
+    decoder: CoreDecoder,
+    options: ImportOptions,
+) -> list[tuple[CoreObject, LevelLight]]:
+    if not options.import_level_objects or not options.import_level_lights:
+        return []
+    return [
+        (record, decoded)
+        for record, decoded in decoder.iter_type(*LEVEL_LIGHT_TYPES)
+        if isinstance(decoded, LevelLight)
+    ]
+
+
+def _create_level_lights(
+    collection: bpy.types.Collection,
+    lights: list[tuple[CoreObject, LevelLight]],
+    options: ImportOptions,
+) -> int:
+    for record, decoded in lights:
+        obj = create_level_light(
+            collection,
+            record,
+            decoded,
+            _level_matrix(
+                decoded.light.geometry.world_node.orientation,
+                options,
+            ),
+            global_scale=options.global_scale,
+            axis_basis=(
+                _map_coordinate_basis() if options.convert_map_axes else None
+            ),
+        )
+        _set_source_properties(obj, record)
+    return len(lights)
+
+
 def _create_level_static_instances(
     collection: bpy.types.Collection,
     decoder: CoreDecoder,
@@ -1490,7 +1543,7 @@ def _create_level_static_instances(
                 for item in render_items
             )
             override_materials = tuple(
-                item.material_override.name
+                item.material_override.material.name
                 for item in render_items
                 if item.material_override is not None
             )
@@ -1614,9 +1667,12 @@ def _static_instance_template_key(
             item.fake_shadow,
             isinstance(item.leaf, _SkinnedMeshLeaf),
             (
-                0
+                None
                 if item.material_override is None
-                else item.material_override.as_pointer()
+                else (
+                    item.material_override.material.as_pointer(),
+                    item.material_override.lightmap_uv,
+                )
             ),
         )
         for item in items
@@ -1639,6 +1695,7 @@ def _create_static_instance_render_object(
         f"{object_name}_P{item.primitive_index:02d}",
         item.template.mesh_data,
     )
+    mesh_object.visible_shadow = leaf.mesh.lighting.cast_shadows
     collection.objects.link(mesh_object)
     mesh_object.parent = placement
     local_matrix = _wrapper_matrix(leaf.wrapper_transforms, options)
@@ -2085,6 +2142,9 @@ def _create_entity_render_objects_impl(
                     f"{object_name}_P{primitive_index:02d}",
                     template.mesh_data,
                 )
+                mesh_object.visible_shadow = (
+                    resolved_mesh.value.lighting.cast_shadows
+                )
                 collection.objects.link(mesh_object)
                 target = _bind_skinned_template(
                     context,
@@ -2166,6 +2226,7 @@ def _create_entity_render_objects_impl(
                     f"{object_name}_P{primitive_index:02d}",
                     leaf_template.mesh_data,
                 )
+                mesh_object.visible_shadow = leaf.mesh.lighting.cast_shadows
                 collection.objects.link(mesh_object)
                 if isinstance(leaf_template, _SkinnedMeshTemplate):
                     target = _bind_skinned_template(
@@ -2619,9 +2680,11 @@ def _resolve_named_entity(
         result.warnings.append(str(exc))
         return None
     if resolved is None:
+        # The index lists only entities with something to show, so this is
+        # usually a gameplay marker and not a missing resource.
         result.warnings.append(
             f"Entity resource {placeholder.resource_class_name}:"
-            f"{placeholder.resource_name} was not found in the configured PSARC"
+            f"{placeholder.resource_name} has no model in the configured PSARC"
         )
     return resolved
 
@@ -2713,12 +2776,6 @@ def _entity_render_references(
         result.warnings.append(
             f"EntityResource {entity.record.display_id} destructibility has "
             f"unsupported type {destructibility.record.type_name}"
-        )
-        return tuple(references)
-    if not destructibility.value.part_states_complete:
-        result.warnings.append(
-            f"EntityResource {entity.record.display_id} uses an unsupported "
-            "destructibility layout; damage-state meshes were skipped"
         )
         return tuple(references)
     for (
@@ -3379,30 +3436,6 @@ def _bind_skinned_template(
     return target
 
 
-def _apply_instance_material_overrides(
-    mesh_object: bpy.types.Object,
-    render_effect: CoreReference,
-    render_effect_decoder: CoreDecoder,
-    instance: StaticMeshInstance,
-    leaf: _MeshLeaf | _SkinnedMeshLeaf,
-    instance_index: int,
-    material_builder: MaterialBuilder | None,
-) -> None:
-    material = _resolve_instance_material_override(
-        render_effect,
-        render_effect_decoder,
-        instance,
-        leaf,
-        instance_index,
-        material_builder,
-    )
-    _assign_instance_material_override(
-        mesh_object,
-        material,
-        instance_index,
-    )
-
-
 def _resolve_instance_material_override(
     render_effect: CoreReference,
     render_effect_decoder: CoreDecoder,
@@ -3410,7 +3443,7 @@ def _resolve_instance_material_override(
     leaf: _MeshLeaf | _SkinnedMeshLeaf,
     instance_index: int,
     material_builder: MaterialBuilder | None,
-) -> bpy.types.Material | None:
+) -> MaterialOverride | None:
     if material_builder is None:
         return None
     for mesh_override in instance.shader_overrides.mesh_overrides:
@@ -3439,16 +3472,17 @@ def _resolve_instance_material_override(
 
 def _assign_instance_material_override(
     mesh_object: bpy.types.Object,
-    material: bpy.types.Material | None,
+    override: MaterialOverride | None,
     instance_index: int,
 ) -> None:
-    if material is None or not mesh_object.material_slots:
+    if override is None or not mesh_object.material_slots:
         return
     slot = mesh_object.material_slots[0]
     slot.link = "OBJECT"
-    slot.material = material
+    slot.material = override.material
+    override.assign_properties(mesh_object)
     mesh_object["kz2_material_override_instance"] = instance_index
-    mesh_object["kz2_material_override_material"] = material.name
+    mesh_object["kz2_material_override_material"] = override.material.name
 
 
 def _map_coordinate_basis() -> Matrix:
@@ -3523,6 +3557,7 @@ def _create_static_mesh(
             options,
             static_position_transform=mesh.local_translate_scale,
         )
+        mesh_object.visible_shadow = mesh.lighting.cast_shadows
         if material_builder is not None:
             material_builder.assign(mesh_object, primitive.render_effect)
         created += 1
@@ -3616,6 +3651,7 @@ def _create_skinned_mesh(
             position_override=positions,
             normal_override=normals,
         )
+        obj.visible_shadow = mesh.lighting.cast_shadows
         _add_skin_weights(obj, skin_vertices, bindings, result)
         if armature is not None:
             modifier = obj.modifiers.new(name="KZ2 Armature", type="ARMATURE")
@@ -3673,259 +3709,156 @@ def _create_mesh_data(
     static_position_transform: tuple[float, float, float, float] | None = None,
     coordinate_basis: Matrix | None = None,
 ) -> bpy.types.Mesh:
-    positions = position_override
-    if positions is None:
-        decoded_positions = decode_semantic(vertex_array, VertexSemantic.POSITION)
-        if decoded_positions is None:
-            decoded_positions = decode_semantic(vertex_array, VertexSemantic.POSITION4)
-        if decoded_positions is None:
-            raise ValueError(f"{name}: vertex array has no position declaration")
-        positions = tuple(
-            (value[0], value[1], value[2]) for value in decoded_positions
-        )
-        if static_position_transform is not None:
-            positions = tuple(
-                reconstruct_static_position(
-                    position,
-                    static_position_transform,
-                )
-                for position in positions
-            )
-
-    use_bulk_topology = _numpy is not None and coordinate_basis is None
-    if use_bulk_topology:
-        if positions:
-            position_array = _numpy.asarray(positions, dtype=_numpy.float32)
-            if position_array.ndim != 2 or position_array.shape[1] < 3:
-                raise ValueError(f"{name}: invalid position array shape")
-            scaled = _numpy.ascontiguousarray(
-                position_array[:, :3] * options.global_scale,
-                dtype=_numpy.float32,
-            )
-        else:
-            scaled = _numpy.empty((0, 3), dtype=_numpy.float32)
-    elif coordinate_basis is None:
-        scaled = tuple(
-            tuple(component * options.global_scale for component in position)
-            for position in positions
-        )
-    else:
-        scaled = tuple(
-            tuple(
-                coordinate_basis
-                @ Vector(position)
-                * options.global_scale
-            )
-            for position in positions
-        )
-    if use_bulk_topology:
-        indexes = _numpy.asarray(index_array.indexes, dtype=_numpy.int64)
-        indexes = indexes + primitive.base_vertex
-        maximum_index = int(indexes.max()) if indexes.size else None
-    else:
-        indexes = tuple(
-            index + primitive.base_vertex for index in index_array.indexes
-        )
-        maximum_index = max(indexes) if indexes else None
-    if maximum_index is not None and maximum_index >= len(scaled):
-        raise ValueError(
-            f"{name}: index {maximum_index} exceeds {len(scaled)} vertices"
-        )
+    indexes = np.asarray(index_array.indexes, dtype=np.int64) + primitive.base_vertex
     if len(indexes) % 3:
         raise ValueError(
             f"{name}: triangle index count {len(indexes)} is not divisible by 3"
         )
+    vertex_count = (
+        vertex_array.vertex_count
+        if position_override is None
+        else len(position_override)
+    )
+    if indexes.size and int(indexes.max()) >= vertex_count:
+        raise ValueError(
+            f"{name}: index {int(indexes.max())} exceeds {vertex_count} vertices"
+        )
+
+    if position_override is None:
+        # Whole levels share one vertex array, so take only what is drawn.
+        vertices, indexes = np.unique(indexes, return_inverse=True)
+        indexes = indexes.reshape(-1)
+    else:
+        # Skin weights are assigned by source vertex number.
+        vertices = np.arange(vertex_count)
+
+    def decode(*semantics: VertexSemantic) -> np.ndarray | None:
+        for semantic in semantics:
+            values = decode_semantic_array(
+                vertex_array,
+                semantic,
+                vertices if vertex_array.vertex_count != len(vertices) else None,
+            )
+            if values is not None:
+                return values
+        return None
+
+    if position_override is None:
+        positions = decode(VertexSemantic.POSITION, VertexSemantic.POSITION4)
+        if positions is None:
+            raise ValueError(f"{name}: vertex array has no position declaration")
+        positions = positions[:, :3]
+        if static_position_transform is not None:
+            offset = np.array(static_position_transform[:3], dtype=np.float32)
+            positions = positions * static_position_transform[3] + offset
+    else:
+        positions = np.asarray(position_override, dtype=np.float32).reshape(-1, 3)
+    if normal_override is None:
+        normals = decode(VertexSemantic.NORMAL)
+    else:
+        normals = np.asarray(normal_override, dtype=np.float32)
+    if coordinate_basis is not None:
+        basis = np.array(coordinate_basis, dtype=np.float32)[:3, :3].T
+        positions = positions @ basis
+        normals = normals[:, :3] @ basis if normals is not None else None
 
     mesh_data = bpy.data.meshes.new(name)
-    if use_bulk_topology:
-        bulk_indexes = _numpy.ascontiguousarray(
-            indexes,
-            dtype=_numpy.int32,
+    mesh_data.vertices.add(len(positions))
+    mesh_data.vertices.foreach_set("co", _flat(positions * options.global_scale))
+    mesh_data.loops.add(len(indexes))
+    mesh_data.loops.foreach_set("vertex_index", _flat(indexes, np.int32))
+    polygon_count = len(indexes) // 3
+    mesh_data.polygons.add(polygon_count)
+    if polygon_count:
+        mesh_data.polygons.foreach_set(
+            "loop_start",
+            np.arange(0, len(indexes), 3, dtype=np.int32),
         )
-        mesh_data.vertices.add(len(scaled))
-        mesh_data.vertices.foreach_set("co", scaled.ravel())
-        mesh_data.loops.add(len(bulk_indexes))
-        mesh_data.loops.foreach_set("vertex_index", bulk_indexes)
-        polygon_count = len(bulk_indexes) // 3
-        mesh_data.polygons.add(polygon_count)
-        if polygon_count:
-            mesh_data.polygons.foreach_set(
-                "loop_start",
-                _numpy.arange(
-                    0,
-                    len(bulk_indexes),
-                    3,
-                    dtype=_numpy.int32,
-                ),
-            )
-            mesh_data.polygons.foreach_set(
-                "loop_total",
-                _numpy.full(polygon_count, 3, dtype=_numpy.int32),
-            )
-    else:
-        faces = [
-            (indexes[index], indexes[index + 1], indexes[index + 2])
-            for index in range(0, len(indexes), 3)
-        ]
-        mesh_data.from_pydata(scaled, (), faces)
-    if use_bulk_topology:
-        mesh_data.update(calc_edges=True)
-    repaired_geometry = mesh_data.validate(clean_customdata=False)
-    if repaired_geometry:
+        mesh_data.polygons.foreach_set(
+            "loop_total",
+            np.full(polygon_count, 3, dtype=np.int32),
+        )
+    mesh_data.update(calc_edges=True)
+    if mesh_data.validate(clean_customdata=False):
         _LOG.warning(
             "%s: repaired invalid or duplicate triangle geometry",
             name,
         )
-    if repaired_geometry or not use_bulk_topology:
         mesh_data.update(calc_edges=True)
 
-    normals = normal_override
-    if normals is None:
-        decoded_normals = decode_semantic(vertex_array, VertexSemantic.NORMAL)
-        if decoded_normals is not None:
-            normals = tuple(
-                (value[0], value[1], value[2]) for value in decoded_normals
-            )
     if normals is not None and len(normals) == len(mesh_data.vertices):
-        if coordinate_basis is not None:
-            normals = tuple(
-                tuple(coordinate_basis @ Vector(normal)) for normal in normals
-            )
-        mesh_data.normals_split_custom_set_from_vertices(normals)
-    elif use_bulk_topology and mesh_data.polygons:
+        mesh_data.normals_split_custom_set_from_vertices(normals[:, :3].tolist())
+    elif polygon_count:
         mesh_data.polygons.foreach_set(
             "use_smooth",
-            _numpy.zeros(len(mesh_data.polygons), dtype=_numpy.bool_),
+            np.zeros(len(mesh_data.polygons), dtype=np.bool_),
         )
 
-    loop_vertices = (
-        _numpy.empty(len(mesh_data.loops), dtype=_numpy.int32)
-        if _numpy is not None
-        else [0] * len(mesh_data.loops)
-    )
+    loop_vertices = np.empty(len(mesh_data.loops), dtype=np.int32)
     mesh_data.loops.foreach_get("vertex_index", loop_vertices)
-    colors = decode_semantic(vertex_array, VertexSemantic.COLOR)
+    colors = decode(VertexSemantic.COLOR)
     if colors is not None and len(colors) == len(mesh_data.vertices):
+        rgba = np.zeros((len(colors), 4), dtype=np.float32)
+        rgba[:, 3] = 1.0
+        rgba[:, : colors.shape[1]] = colors
         color_attribute = mesh_data.color_attributes.new(
             name=KZ2_VERTEX_COLOR_ATTRIBUTE,
             type="FLOAT_COLOR",
             domain="CORNER",
         )
-        color_data = None
-        if _numpy is not None:
-            try:
-                source_colors = _numpy.asarray(
-                    colors,
-                    dtype=_numpy.float32,
-                )
-            except (TypeError, ValueError):
-                source_colors = None
-            if source_colors is not None and source_colors.ndim == 2:
-                vertex_colors = _numpy.zeros(
-                    (len(source_colors), 4),
-                    dtype=_numpy.float32,
-                )
-                vertex_colors[:, 3] = 1.0
-                component_count = min(4, source_colors.shape[1])
-                vertex_colors[:, :component_count] = source_colors[
-                    :, :component_count
-                ]
-                color_data = _numpy.ascontiguousarray(
-                    vertex_colors[loop_vertices]
-                ).ravel()
-        if color_data is None:
-            color_data = [
-                (
-                    color[component]
-                    if component < len(color)
-                    else (1.0 if component == 3 else 0.0)
-                )
-                for vertex_index in loop_vertices
-                for color in (colors[vertex_index],)
-                for component in range(4)
-            ]
-        color_attribute.data.foreach_set("color", color_data)
-    for uv_index, semantic in enumerate(
-        (
-            VertexSemantic.UV0,
-            VertexSemantic.UV1,
-            VertexSemantic.UV2,
-            VertexSemantic.UV3,
-            VertexSemantic.UV4,
-            VertexSemantic.UV5,
-            VertexSemantic.UV6,
-        )
-    ):
-        values = decode_semantic(vertex_array, semantic)
-        if values is None:
+        color_attribute.data.foreach_set("color", _flat(rgba[loop_vertices]))
+    _add_uv_layers(mesh_data, decode, loop_vertices, flip_v=options.flip_uv_v)
+    return mesh_data
+
+
+def _add_uv_layers(
+    mesh_data: bpy.types.Mesh,
+    decode: Callable[[VertexSemantic], np.ndarray | None],
+    loop_vertices: np.ndarray,
+    *,
+    flip_v: bool,
+) -> None:
+    """Create one layer for every stored UV pair.
+
+    A set with four components holds two pairs. Level geometry keeps lightmap
+    coordinates in the first pair of set 0 and diffuse ones in the second.
+    Every retail shader samples ``(u, 1 - v)`` of either pair.
+    """
+
+    def add_layer(name: str, pair: np.ndarray) -> bpy.types.MeshUVLoopLayer | None:
+        if len(mesh_data.uv_layers) >= _MAX_UV_LAYERS:
+            _LOG.warning("%s: Blender has no room for %s", mesh_data.name, name)
+            return None
+        if flip_v:
+            pair = np.stack([pair[:, 0], 1.0 - pair[:, 1]], axis=1)
+        layer = mesh_data.uv_layers.new(name=name)
+        layer.data.foreach_set("uv", _flat(pair[loop_vertices]))
+        return layer
+
+    diffuse_layer = None
+    for uv_set in range(VertexSemantic.UV6 - VertexSemantic.UV0 + 1):
+        values = decode(VertexSemantic(VertexSemantic.UV0 + uv_set))
+        if values is None or values.shape[1] < 2:
             continue
-        source_uvs = None
-        diffuse_uvs = None
-        if _numpy is not None:
-            try:
-                uv_values = _numpy.asarray(values, dtype=_numpy.float32)
-            except (TypeError, ValueError):
-                uv_values = None
-            if (
-                uv_values is not None
-                and uv_values.ndim == 2
-                and uv_values.shape[1] >= 2
-            ):
-                source_uvs = _numpy.ascontiguousarray(uv_values[:, :2])
-                if options.flip_uv_v:
-                    source_uvs[:, 1] = 1.0 - source_uvs[:, 1]
-                if uv_values.shape[1] >= 4:
-                    diffuse_uvs = _numpy.ascontiguousarray(
-                        uv_values[:, 2:4]
-                    )
-                    if not options.flip_uv_v:
-                        diffuse_uvs[:, 1] = 1.0 - diffuse_uvs[:, 1]
-                else:
-                    diffuse_uvs = source_uvs
-        if source_uvs is None:
-            vertex_pairs = [
-                blender_uv_pairs(value, flip_v=options.flip_uv_v)
-                for value in values
-            ]
-        layer = mesh_data.uv_layers.new(name=f"UV{uv_index}")
-        if source_uvs is not None:
-            layer.data.foreach_set(
-                "uv",
-                _numpy.ascontiguousarray(
-                    source_uvs[loop_vertices]
-                ).ravel(),
+        add_layer(uv_layer_name(uv_set, False), values[:, :2])
+        second_pair = values[:, 2:4] if values.shape[1] == 4 else None
+        if uv_set == 0:
+            # Always present, so that materials can rely on one layer name.
+            diffuse_layer = add_layer(
+                uv_layer_name(uv_set, True),
+                values[:, :2] if second_pair is None else second_pair,
             )
-        else:
-            layer.data.foreach_set(
-                "uv",
-                [
-                    component
-                    for vertex_index in loop_vertices
-                    for component in vertex_pairs[vertex_index][0]
-                ],
-            )
-        if semantic != VertexSemantic.UV0:
-            continue
-        diffuse_layer = mesh_data.uv_layers.new(name="DiffuseUV")
-        if diffuse_uvs is not None:
-            diffuse_layer.data.foreach_set(
-                "uv",
-                _numpy.ascontiguousarray(
-                    diffuse_uvs[loop_vertices]
-                ).ravel(),
-            )
-        else:
-            diffuse_layer.data.foreach_set(
-                "uv",
-                [
-                    component
-                    for vertex_index in loop_vertices
-                    for component in vertex_pairs[vertex_index][1]
-                ],
-            )
+        elif second_pair is not None:
+            add_layer(uv_layer_name(uv_set, True), second_pair)
+    if diffuse_layer is not None:
+        # Adding layers invalidates earlier references.
+        diffuse_layer = mesh_data.uv_layers[DIFFUSE_UV_LAYER]
         mesh_data.uv_layers.active = diffuse_layer
         diffuse_layer.active_render = True
-    return mesh_data
+
+
+def _flat(values: np.ndarray, data_type: type = np.float32) -> np.ndarray:
+    return np.ascontiguousarray(values, dtype=data_type).ravel()
 
 
 def _add_skin_weights(
@@ -3965,6 +3898,38 @@ def _add_skin_weights(
     return weighted_bone_names
 
 
+@contextmanager
+def _armature_edit_mode(
+    context: bpy.types.Context,
+    armature_object: bpy.types.Object,
+) -> Iterator[None]:
+    """Edit an armature in a scene of its own.
+
+    Each mode switch evaluates all objects of its view layer, which takes
+    seconds in an imported map. The separate scene also works for an armature
+    whose collection is only instanced, and keeps the user's selection.
+    """
+
+    stage = bpy.data.scenes.new("KZ2 Armature Stage")
+    try:
+        view_layer = stage.view_layers[0]
+        stage.collection.objects.link(armature_object)
+        view_layer.objects.active = armature_object
+        with context.temp_override(
+            scene=stage,
+            view_layer=view_layer,
+            active_object=armature_object,
+            object=armature_object,
+        ):
+            bpy.ops.object.mode_set(mode="EDIT")
+            try:
+                yield
+            finally:
+                bpy.ops.object.mode_set(mode="OBJECT")
+    finally:
+        bpy.data.scenes.remove(stage)
+
+
 def _create_armature(
     context: bpy.types.Context,
     collection: bpy.types.Collection,
@@ -3980,14 +3945,7 @@ def _create_armature(
     armature_object["kz2_joint_count"] = len(skeleton.joints)
     armature_object["kz2_global_scale"] = options.global_scale
 
-    previous_active = context.view_layer.objects.active
-    previously_selected = tuple(context.selected_objects)
-    for selected in previously_selected:
-        selected.select_set(False)
-    armature_object.select_set(True)
-    context.view_layer.objects.active = armature_object
-    bpy.ops.object.mode_set(mode="EDIT")
-    try:
+    with _armature_edit_mode(context, armature_object):
         world_matrices = _joint_world_matrices(skeleton, options.global_scale)
         edit_bones: dict[str, bpy.types.EditBone] = {}
         for joint, world in zip(skeleton.joints, world_matrices, strict=True):
@@ -4000,13 +3958,6 @@ def _create_armature(
             if joint.parent_name:
                 edit_bones[joint.name].parent = edit_bones[joint.parent_name]
                 edit_bones[joint.name].use_connect = False
-    finally:
-        bpy.ops.object.mode_set(mode="OBJECT")
-        armature_object.select_set(False)
-        for selected in previously_selected:
-            if selected.name in context.view_layer.objects:
-                selected.select_set(True)
-        context.view_layer.objects.active = previous_active
     for joint_index, joint in enumerate(skeleton.joints):
         bone = armature_data.bones[joint.name]
         bone["kz2_joint_index"] = joint_index

@@ -6,7 +6,9 @@ import unittest
 from io_scene_killzone2.kz2_assets.core import CORE_SIGNATURE, CoreFile
 from io_scene_killzone2.kz2_assets.errors import FormatError
 from io_scene_killzone2.kz2_assets.level import (
+    CoreScript,
     MeshHierarchyShaderOverrides,
+    SpotLight,
     StaticMeshInstance,
 )
 
@@ -154,7 +156,6 @@ class CoreTests(unittest.TestCase):
         core = CoreFile.from_bytes(
             synthetic_direct_core(b"StaticMeshInstance", payload),
             source="direct.core",
-            parse_direct_objects=True,
         )
         direct = core.objects[0]
         self.assertEqual(0, direct.payload_size)
@@ -189,8 +190,113 @@ class CoreTests(unittest.TestCase):
             CoreFile.from_bytes(
                 synthetic_direct_core(b"FutureDirectType", b""),
                 source="unknown-direct.core",
-                parse_direct_objects=True,
             )
+
+    def test_every_direct_record_keeps_the_next_object_aligned(self) -> None:
+        reference = external_reference(b"id")
+        vector = struct.pack(">3f", 1.0, 2.0, 3.0)
+        payloads = {
+            b"PhonemeChannel": (
+                struct.pack(">if", 12, 1.0)
+                + compact(1)
+                + struct.pack(">if", 42, 0.5)
+            ),
+            b"LeanAndPeekAction": (
+                struct.pack(">ii", 1, 2)
+                + vector * 3
+                + struct.pack(">9f", *range(9))
+                + compact(1)
+                + reference
+                + reference
+            ),
+            b"LeanAndPeekPosition": (
+                struct.pack(">ii", 1, 2) + compact(1) + reference
+            ),
+            b"GlobalDamageModifier": (
+                b"\x01\x01"
+                + compact(1)
+                + b"\x01\x01\x00\x02"
+                + struct.pack(">i", 3)
+                + b"\x00"
+                + struct.pack(">f", 1.5)
+            ),
+            b"LevelAssetInfo": (
+                b"\x01" + compact(1) + b"\x02" + compact(2) + b"\x01\x02"
+            ),
+            b"LightingSetup": b"\x01\x01" + compact(1) + reference,
+            b"LightingSetupSet": compact(1) + reference + b"\x02\x01",
+        }
+        for type_name, payload in payloads.items():
+            with self.subTest(type_name=type_name.decode()):
+                core = CoreFile.from_bytes(
+                    synthetic_direct_core(type_name, payload),
+                    source="direct.core",
+                )
+                self.assertEqual(len(payload), core.objects[0].direct_size)
+                self.assertEqual(b"abc", core.reader_for(1).read(3))
+                self.assertEqual(0, core.trailing_bytes)
+
+    def test_core_script_keeps_source_text_and_bytecode(self) -> None:
+        prefix = synthetic_direct_core(b"CoreScript", b"")
+        # Allocation lists of the following object plus its "abc" payload.
+        payload_offset = len(prefix) - 5
+
+        def align(data: bytearray) -> None:
+            data.extend(bytes(-(payload_offset + len(data)) % 4))
+
+        payload = bytearray(b"\x01\x00")
+        payload.extend(struct.pack(">II", 2, 0))
+        align(payload)
+        payload.extend(struct.pack(">I", 5) + b"a = 1")
+        align(payload)
+        payload.extend(bytes.fromhex("1b4c75615100000404040400"))
+        payload.extend(struct.pack(">3I", 0, 0, 0) + b"\x00\x00\x02\x02")
+        payload.extend(struct.pack(">I", 1) + b"\x00\x80\x00\x1e")
+        payload.extend(bytes(5 * 4))
+        align(payload)
+
+        core = CoreFile.from_bytes(
+            synthetic_direct_core(b"CoreScript", bytes(payload)),
+            source="script.core",
+        )
+        script = core.objects[0].direct_value
+        self.assertIsInstance(script, CoreScript)
+        self.assertEqual("LMUVShift", script.name)
+        self.assertEqual(b"a = 1", script.source_text)
+        self.assertEqual(b"\x00\x80\x00\x1e", script.root.instructions)
+        self.assertEqual(b"abc", core.reader_for(1).read(3))
+
+    def test_spot_light_fields_are_named(self) -> None:
+        identity = [float(row == column) for row in range(4) for column in range(4)]
+        payload = (
+            b"\x00\x00"
+            + struct.pack(">16f", *identity)
+            + struct.pack(">Iff", 0, 1.0, 0.0)
+            + b"\x01\x00"
+            + struct.pack(">3i", 2, 1, 0)
+            + b"\x00\x00"
+            + bytes((255, 128, 0, 255))
+            + struct.pack(">f", 10.0)
+            + b"\x01\x01\x00"
+            + b"\x00\x00"
+            + struct.pack(">ii6f", 512, 4, 0.5, 1.0, 1.0, 0.0, 0.0, 1.0)
+            + struct.pack(">5f", 60.0, 50.0, 0.5, 20.0, 0.25)
+            + b"\x00\x00"
+        )
+        core = CoreFile.from_bytes(
+            synthetic_direct_core(b"SpotLight", payload),
+            source="light.core",
+        )
+        light = core.objects[0].direct_value
+        self.assertIsInstance(light, SpotLight)
+        self.assertEqual("LMUVShift", light.light.name)
+        self.assertEqual((255, 128, 0, 255), light.light.diffuse)
+        self.assertEqual(10.0, light.light.intensity)
+        self.assertFalse(light.light.cast_shadows)
+        self.assertEqual(512, light.shadow.shadow_map_size)
+        self.assertEqual((60.0, 50.0), (light.cone_angle, light.hotspot_angle))
+        self.assertEqual((0.5, 20.0), (light.near_range, light.far_range))
+        self.assertEqual(b"abc", core.reader_for(1).read(3))
 
 
 if __name__ == "__main__":

@@ -14,56 +14,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-LEVEL_DIRECT_TYPES = frozenset(
-    {
-        "GameScript",
-        "Portal",
-        "StreamingHintTrigger",
-        "PhysicsCollisionInstance",
-        "AmbientSoundZone",
-        "CollisionTrigger",
-        "Zone",
-        "EntityPlaceHolder",
-        "AIMarker",
-        "CollisionInstance",
-        "StaticMeshInstance",
-        "SoundMixResource",
-        "ReverbZone",
-        "Occluder",
-        "RenderZone",
-        "OmniLight",
-        "SpotLight",
-        "WindBox",
-        "AmbientSoundPortal",
-        "BlendExpression",
-        "AIWaypointNeighbors",
-        "AITerrainManager",
-        "AINearestWaypoint",
-        "AIAreaGraph",
-        "AIWaypointAreaRadiusTable",
-        "AIWaypointGrid",
-        "AIArea",
-        "AIWaypointBufferManager",
-        "AILinkTypeInfoSpecialObject",
-        "Camera",
-        "WeakResourceReference",
-        "SimpleAnimatingSkinnedMeshInstance",
-        "ParticleSystemInstance",
-        "CollisionMeshInstance",
-        "CoronaInstance",
-        "SunLight",
-        "AnimationMotionCurve",
-        "AnimationMotionDirectional",
-        "PhysicsWaterPool",
-        "MeshHierachyShaderOverrides",
-        "LightAttachedCorona",
-        "RenderEffectInstanceImp1",
-        "AIAtmosphereBox",
-        "LumpOptimizationSettingsGame",
-    }
-)
-
-
 @dataclass(frozen=True, slots=True)
 class WorldNode:
     parent: CoreReference
@@ -203,16 +153,60 @@ class Shape2DExtrusion:
 class Light:
     geometry: GeometryObjectInstance
     name: str
-    fields_0: bytes
-    resource_0: CoreReference
-    fields_1: bytes
-    resource_1: CoreReference
+    name_is_identifier: int
+    lit_flag: int
+    falloff_type: int
+    influence_accuracy: int
+    resource: CoreReference
+    diffuse: tuple[int, int, int, int]
+    intensity: float
+    emit_diffuse: bool
+    emit_specular: bool
+    cast_shadows: bool
+    corona: CoreReference
 
 
 @dataclass(frozen=True, slots=True)
-class ShadowedLight:
+class LightShadowSettings:
+    shadow_map_size: int
+    filter_samples_count: int
+    depth_bias: float
+    filter_size: float
+    screen_space_size_modifier: float
+    shadow_map_size_threshold: float
+    stop_shadow_casting_size_range: tuple[float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class OmniLight:
     light: Light
-    shadow_fields: bytes
+    shadow: LightShadowSettings
+    fade_ratio: float
+    radius: float
+    shadow_cone_angle: float
+    shadow_hotspot_angle: float
+
+
+@dataclass(frozen=True, slots=True)
+class SpotLight:
+    light: Light
+    shadow: LightShadowSettings
+    cone_angle: float
+    hotspot_angle: float
+    near_range: float
+    far_range: float
+    depth_fade_ratio: float
+    projector_texture: CoreReference
+
+
+@dataclass(frozen=True, slots=True)
+class SunLight:
+    light: Light
+    near_range: float
+    far_range: float
+    filter_size: float
+    cascade_count: int
+    cascade_settings: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,15 +252,15 @@ class LuaPrototype:
 
 
 @dataclass(frozen=True, slots=True)
-class GameScript:
-    core_script_field_0: int
-    core_script_field_1: bytes
-    core_script_field_2: bytes
-    core_script_object_or_index: int
-    core_script_field_3: int
-    game_script_object_or_index_0: int
-    game_script_object_or_index_1: int
-    zero_auxiliary_word: int | None
+class CoreScript:
+    """A named script with optional source text and its Lua 5.1 bytecode."""
+
+    type_name: str
+    name: str
+    name_is_identifier: int
+    unknown_0: int
+    unknown_1: int
+    source_text: bytes
     lua_header: bytes
     root: LuaPrototype
 
@@ -278,7 +272,10 @@ DirectObject: TypeAlias = (
     | PhysicsCollisionInstance
     | MeshHierarchyShaderOverrides
     | StructuredDirectObject
-    | GameScript
+    | CoreScript
+    | OmniLight
+    | SpotLight
+    | SunLight
 )
 
 
@@ -371,7 +368,7 @@ def parse_direct_object(
     if parser is None:
         reader.fail(
             "unsupported zero-sized direct serializer",
-            expected="a registered retail level direct type",
+            expected="a registered retail direct type",
             observed=obj.type_name,
         )
         raise AssertionError("unreachable")
@@ -482,55 +479,80 @@ def _read_light(core: CoreFile, reader: BinaryReader) -> Light:
     return Light(
         geometry=_read_geometry_object(core, reader),
         name=core.read_string_index(reader, "String"),
-        fields_0=reader.read(13),
-        resource_0=core.read_reference(reader),
-        fields_1=reader.read(11),
-        resource_1=core.read_reference(reader),
+        name_is_identifier=reader.u8(),
+        lit_flag=reader.i32(),
+        falloff_type=reader.i32(),
+        influence_accuracy=reader.i32(),
+        resource=core.read_reference(reader),
+        diffuse=(reader.u8(), reader.u8(), reader.u8(), reader.u8()),
+        intensity=_read_f32(reader, "light intensity"),
+        emit_diffuse=bool(reader.u8()),
+        emit_specular=bool(reader.u8()),
+        cast_shadows=bool(reader.u8()),
+        corona=core.read_reference(reader),
     )
 
 
-def _read_shadowed_light(core: CoreFile, reader: BinaryReader) -> ShadowedLight:
-    return ShadowedLight(
-        light=_read_light(core, reader),
-        shadow_fields=reader.read(32),
+def _read_light_shadow_settings(reader: BinaryReader) -> LightShadowSettings:
+    return LightShadowSettings(
+        shadow_map_size=reader.i32(),
+        filter_samples_count=reader.i32(),
+        depth_bias=_read_f32(reader, "light depth bias"),
+        filter_size=_read_f32(reader, "light filter size"),
+        screen_space_size_modifier=_read_f32(
+            reader,
+            "light screen-space size modifier",
+        ),
+        shadow_map_size_threshold=_read_f32(
+            reader,
+            "light shadow-map size threshold",
+        ),
+        stop_shadow_casting_size_range=(
+            _read_f32(reader, "light shadow size range"),
+            _read_f32(reader, "light shadow size range"),
+        ),
     )
 
 
-def _parse_game_script(core: CoreFile, reader: BinaryReader) -> GameScript:
-    del core
-    field_0 = reader.u8()
-    field_1 = reader.read(4)
-    field_2 = reader.read(4)
-    core_object_or_index = reader.compact_scalar()
-    field_3 = reader.u8()
-    game_object_or_index_0 = reader.compact_scalar()
-    game_object_or_index_1 = reader.compact_scalar()
-    _align_zero(reader, 4, "GameScript wrapper")
-    zero_auxiliary_word = None
-    if reader.remaining >= 4 and reader.data[
-        reader.position : reader.position + 4
-    ].tobytes() == bytes(4):
-        zero_auxiliary_word = reader.u32()
+def _parse_game_script(core: CoreFile, reader: BinaryReader) -> CoreScript:
+    return _read_core_script("GameScript", core, reader)
+
+
+def _parse_core_script(core: CoreFile, reader: BinaryReader) -> CoreScript:
+    return _read_core_script("CoreScript", core, reader)
+
+
+def _read_core_script(
+    type_name: str,
+    core: CoreFile,
+    reader: BinaryReader,
+) -> CoreScript:
+    name = core.read_string_index(reader, "String")
+    name_is_identifier = reader.u8()
+    unknown_0 = reader.u32()
+    unknown_1 = reader.u32()
+    _align_zero(reader, 4, f"{type_name} wrapper")
+    source_size = _read_u32_count(reader, f"{type_name} source size")
+    source_text = reader.read(source_size)
+    _align_zero(reader, 4, f"{type_name} source")
     lua_header = reader.read(12)
     expected_header = bytes.fromhex("1b4c75615100000404040400")
     if lua_header != expected_header:
         reader.fail(
-            "invalid GameScript Lua header",
+            f"invalid {type_name} Lua header",
             offset=reader.position - 12,
             expected=expected_header,
             observed=lua_header,
         )
     root = _read_lua_prototype(reader, depth=0)
-    _align_zero(reader, 4, "GameScript payload")
-    return GameScript(
-        core_script_field_0=field_0,
-        core_script_field_1=field_1,
-        core_script_field_2=field_2,
-        core_script_object_or_index=core_object_or_index,
-        core_script_field_3=field_3,
-        game_script_object_or_index_0=game_object_or_index_0,
-        game_script_object_or_index_1=game_object_or_index_1,
-        zero_auxiliary_word=zero_auxiliary_word,
+    _align_zero(reader, 4, f"{type_name} payload")
+    return CoreScript(
+        type_name=type_name,
+        name=name,
+        name_is_identifier=name_is_identifier,
+        unknown_0=unknown_0,
+        unknown_1=unknown_1,
+        source_text=source_text,
         lua_header=lua_header,
         root=root,
     )
@@ -538,7 +560,7 @@ def _parse_game_script(core: CoreFile, reader: BinaryReader) -> GameScript:
 
 def _read_lua_prototype(reader: BinaryReader, *, depth: int) -> LuaPrototype:
     if depth > 128:
-        reader.fail("GameScript Lua prototype nesting is too deep")
+        reader.fail("Lua prototype nesting is too deep")
     source = _read_lua_string(reader)
     line_defined = reader.u32()
     last_line_defined = reader.u32()
@@ -562,7 +584,7 @@ def _read_lua_prototype(reader: BinaryReader, *, depth: int) -> LuaPrototype:
             value = _read_lua_string(reader)
         else:
             reader.fail(
-                "unsupported GameScript Lua constant tag",
+                "unsupported Lua constant tag",
                 expected="0, 1, 3, or 4",
                 observed=tag,
             )
@@ -604,7 +626,7 @@ def _read_lua_string(reader: BinaryReader) -> bytes:
     size = reader.u32()
     if size > reader.remaining:
         reader.fail(
-            "GameScript Lua string is out of bounds",
+            "Lua string is out of bounds",
             expected=f"at most {reader.remaining}",
             observed=size,
         )
@@ -727,11 +749,26 @@ def _parse_render_zone(
     return _structured(
         "RenderZone",
         shape=_read_shape_2d_extrusion(core, reader),
-        render_fields_0=reader.read(12),
-        resource_0=core.read_reference(reader),
-        render_fields_1=reader.read(45),
-        resource_1=core.read_reference(reader),
-        tail_fields=reader.read(4),
+        priority=reader.i32(),
+        fade_distance=_read_f32(reader, "render-zone fade distance"),
+        far_plane=_read_f32(reader, "render-zone far plane"),
+        cubemap_texture=core.read_reference(reader),
+        ambient_light_color=_read_vector3(reader),
+        ambient_light_vector=_read_vector3(reader),
+        ambient_light_bias_ratio=_read_f32(
+            reader,
+            "render-zone ambient bias ratio",
+        ),
+        ambient_light_world_space=reader.u8(),
+        reflection_cube_intensity=tuple(
+            _read_f32(reader, "render-zone reflection intensity")
+            for _ in range(4)
+        ),
+        post_process_settings=core.read_reference(reader),
+        particle_system_emit_rate=_read_f32(
+            reader,
+            "render-zone particle emit rate",
+        ),
     )
 
 
@@ -949,37 +986,41 @@ def _parse_weak_resource_reference(
     )
 
 
-def _parse_omni_light(
-    core: CoreFile,
-    reader: BinaryReader,
-) -> StructuredDirectObject:
-    return _structured(
-        "OmniLight",
-        light=_read_shadowed_light(core, reader),
-        omni_fields=reader.read(16),
-    )
-
-
-def _parse_spot_light(
-    core: CoreFile,
-    reader: BinaryReader,
-) -> StructuredDirectObject:
-    return _structured(
-        "SpotLight",
-        light=_read_shadowed_light(core, reader),
-        spot_fields=reader.read(20),
-        spot_resource=core.read_reference(reader),
-    )
-
-
-def _parse_sun_light(
-    core: CoreFile,
-    reader: BinaryReader,
-) -> StructuredDirectObject:
-    return _structured(
-        "SunLight",
+def _parse_omni_light(core: CoreFile, reader: BinaryReader) -> OmniLight:
+    return OmniLight(
         light=_read_light(core, reader),
-        sun_fields=reader.read(141),
+        shadow=_read_light_shadow_settings(reader),
+        fade_ratio=_read_f32(reader, "omni-light fade ratio"),
+        radius=_read_f32(reader, "omni-light radius"),
+        shadow_cone_angle=_read_f32(reader, "omni-light shadow cone angle"),
+        shadow_hotspot_angle=_read_f32(
+            reader,
+            "omni-light shadow hotspot angle",
+        ),
+    )
+
+
+def _parse_spot_light(core: CoreFile, reader: BinaryReader) -> SpotLight:
+    return SpotLight(
+        light=_read_light(core, reader),
+        shadow=_read_light_shadow_settings(reader),
+        cone_angle=_read_f32(reader, "spot-light cone angle"),
+        hotspot_angle=_read_f32(reader, "spot-light hotspot angle"),
+        near_range=_read_f32(reader, "spot-light near range"),
+        far_range=_read_f32(reader, "spot-light far range"),
+        depth_fade_ratio=_read_f32(reader, "spot-light depth fade ratio"),
+        projector_texture=core.read_reference(reader),
+    )
+
+
+def _parse_sun_light(core: CoreFile, reader: BinaryReader) -> SunLight:
+    return SunLight(
+        light=_read_light(core, reader),
+        near_range=_read_f32(reader, "sun-light near range"),
+        far_range=_read_f32(reader, "sun-light far range"),
+        filter_size=_read_f32(reader, "sun-light filter size"),
+        cascade_count=reader.i32(),
+        cascade_settings=reader.read(125),
     )
 
 
@@ -1004,9 +1045,18 @@ def _parse_camera(
         "Camera",
         world_node=_read_world_node(core, reader),
         name=core.read_string_index(reader, "String"),
-        unknown_0=reader.u8(),
-        camera_resource=core.read_reference(reader),
-        camera_fields=reader.read(25),
+        name_is_identifier=reader.u8(),
+        animator_resource=core.read_reference(reader),
+        use_mouse=reader.u8(),
+        use_joystick=reader.u8(),
+        use_keyboard=reader.u8(),
+        near_plane=_read_f32(reader, "camera near plane"),
+        far_plane=_read_f32(reader, "camera far plane"),
+        field_of_view=_read_f32(reader, "camera field of view"),
+        view_cone_aspect=_read_f32(reader, "camera view-cone aspect"),
+        perspective=reader.u8(),
+        zoom=_read_f32(reader, "camera zoom"),
+        fov_aspect_adjust=reader.u8(),
     )
 
 
@@ -1222,6 +1272,155 @@ def _parse_lump_optimization_settings(
     )
 
 
+def _parse_phoneme_channel(
+    core: CoreFile,
+    reader: BinaryReader,
+) -> StructuredDirectObject:
+    del core
+    channel_index = reader.i32()
+    scale_factor = _read_f32(reader, "phoneme channel scale factor")
+    target_count = reader.count("phoneme channel target count")
+    return _structured(
+        "PhonemeChannel",
+        channel_index=channel_index,
+        scale_factor=scale_factor,
+        targets=tuple(
+            (reader.i32(), _read_f32(reader, "phoneme target factor"))
+            for _ in range(target_count)
+        ),
+    )
+
+
+def _parse_lean_and_peek_action(
+    core: CoreFile,
+    reader: BinaryReader,
+) -> StructuredDirectObject:
+    action = reader.i32()
+    peek_type = reader.i32()
+    eye_position = _read_vector3(reader)
+    weapon_position = _read_vector3(reader)
+    cover_position = _read_vector3(reader)
+    base_heading = _read_f32(reader, "lean-and-peek base heading")
+    ranges = tuple(
+        (
+            _read_f32(reader, "lean-and-peek range"),
+            _read_f32(reader, "lean-and-peek range"),
+        )
+        for _ in range(4)
+    )
+    transition_count = reader.count("lean-and-peek transition count")
+    return _structured(
+        "LeanAndPeekAction",
+        action=action,
+        peek_type=peek_type,
+        eye_position=eye_position,
+        weapon_position=weapon_position,
+        cover_position=cover_position,
+        base_heading=base_heading,
+        ranges=ranges,
+        possible_transitions=tuple(
+            core.read_reference(reader) for _ in range(transition_count)
+        ),
+        position=core.read_reference(reader),
+    )
+
+
+def _parse_lean_and_peek_position(
+    core: CoreFile,
+    reader: BinaryReader,
+) -> StructuredDirectObject:
+    stance = reader.i32()
+    direction = reader.i32()
+    action_count = reader.count("lean-and-peek action count")
+    return _structured(
+        "LeanAndPeekPosition",
+        stance=stance,
+        direction=direction,
+        actions=tuple(
+            core.read_reference(reader) for _ in range(action_count)
+        ),
+    )
+
+
+def _parse_global_damage_modifier(
+    core: CoreFile,
+    reader: BinaryReader,
+) -> StructuredDirectObject:
+    name = core.read_string_index(reader, "String")
+    name_is_identifier = reader.u8()
+    modifier_count = reader.count("global damage-modifier count")
+    return _structured(
+        "GlobalDamageModifier",
+        name=name,
+        name_is_identifier=name_is_identifier,
+        modifiers=tuple(
+            _structured(
+                "DamageModifier",
+                victim_faction=core.read_string_index(reader, "String"),
+                victim_is_player=reader.u8(),
+                attacker_is_player=reader.u8(),
+                attacker_faction=core.read_string_index(reader, "String"),
+                self_damage=reader.i32(),
+                weapon_resource_name=core.read_string_index(reader, "String"),
+                damage_modifier=_read_f32(reader, "damage modifier"),
+            )
+            for _ in range(modifier_count)
+        ),
+    )
+
+
+def _parse_level_asset_info(
+    core: CoreFile,
+    reader: BinaryReader,
+) -> StructuredDirectObject:
+    name = core.read_string_index(reader, "String")
+    group_count = reader.count("level asset-info group count")
+    groups: list[tuple[str, tuple[str, ...]]] = []
+    for _ in range(group_count):
+        group_name = core.read_string_index(reader, "String")
+        value_count = reader.count("level asset-info value count")
+        groups.append(
+            (
+                group_name,
+                tuple(
+                    core.read_string_index(reader, "String")
+                    for _ in range(value_count)
+                ),
+            )
+        )
+    return _structured("LevelAssetInfo", name=name, groups=tuple(groups))
+
+
+def _parse_lighting_setup(
+    core: CoreFile,
+    reader: BinaryReader,
+) -> StructuredDirectObject:
+    name = core.read_string_index(reader, "String")
+    name_is_identifier = reader.u8()
+    resource_count = reader.count("lighting-setup resource count")
+    return _structured(
+        "LightingSetup",
+        name=name,
+        name_is_identifier=name_is_identifier,
+        resources=tuple(
+            core.read_reference(reader) for _ in range(resource_count)
+        ),
+    )
+
+
+def _parse_lighting_setup_set(
+    core: CoreFile,
+    reader: BinaryReader,
+) -> StructuredDirectObject:
+    setup_count = reader.count("lighting-setup count")
+    return _structured(
+        "LightingSetupSet",
+        setups=tuple(core.read_reference(reader) for _ in range(setup_count)),
+        name=core.read_string_index(reader, "String"),
+        name_is_identifier=reader.u8(),
+    )
+
+
 def _read_matrix4(reader: BinaryReader) -> Matrix4:
     rows = tuple(
         tuple(_read_f32(reader, "matrix component") for _ in range(4))
@@ -1332,4 +1531,16 @@ _DIRECT_PARSERS: dict[
     "CollisionInstance": _parse_collision_instance,
     "PhysicsCollisionInstance": _parse_physics_collision_instance,
     "MeshHierachyShaderOverrides": _read_shader_overrides,
+    "CoreScript": _parse_core_script,
+    "GlobalDamageModifier": _parse_global_damage_modifier,
+    "LeanAndPeekAction": _parse_lean_and_peek_action,
+    "LeanAndPeekPosition": _parse_lean_and_peek_position,
+    "LevelAssetInfo": _parse_level_asset_info,
+    "LightingSetup": _parse_lighting_setup,
+    "LightingSetupSet": _parse_lighting_setup_set,
+    "PhonemeChannel": _parse_phoneme_channel,
 }
+
+#: Reflected types whose object table stores a zero payload size. Their length
+#: is only known to their own serializer, so every one of them needs a parser.
+DIRECT_OBJECT_TYPES = frozenset(_DIRECT_PARSERS)

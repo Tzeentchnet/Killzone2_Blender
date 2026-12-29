@@ -5,36 +5,116 @@ results.
 
 ## Unreleased
 
+### Added
+
+- Omni, spot, and sun lights of campaign and multiplayer maps are imported as
+  Blender lights. The **Level Lights** option turns them off. Lights that exist
+  only in the lightmaps are imported hidden. The brightness is an
+  approximation, because the game's lights fall off differently.
+- Materials reproduce blend modes, backface culling, and pixel discard on
+  foliage, fences, and hair.
+- Meshes that do not cast shadows in the game, such as sky domes, do not cast
+  shadows in Blender.
+- Imports with more than ten warnings list all of them in the text block
+  `KZ2 Import Report`. Repeated warnings are merged and counted.
+- `tools/build_default_cache.py` rebuilds the bundled entity catalog and
+  resource index without local paths.
+
+### Changed
+
+- Preview materials are measured from the compiled shaders. The importer
+  decodes the PS3 vertex and fragment programs, evaluates them for test
+  inputs, and derives color, emission, opacity, cutout, normal, specular, and
+  UV behavior. This replaces the hand-written shader profiles and also covers
+  the shaders that had none.
+- The new material property `kz2_preview_status` is `measured`, `approximate`,
+  or `assumed`. The `kz2_profile_*` properties are gone.
+- Specular intensity and power are converted to Principled roughness and IOR
+  level with the engine's own scale. Most surfaces look slightly rougher than
+  before.
+- The bundled catalog was rebuilt. It contains 162 more entities and about
+  11,500 more resource definitions, and seven shared CORE files that could not
+  be read before. Catalogs that were scanned with an earlier version are
+  ignored: the bundled catalog replaces them for the retail archive, and other
+  archives need a new scan.
+- `bl_info` was removed. Blender extensions read only the manifest.
+
 ### Fixed
 
-- Complete campaign-map imports no longer stop after the first CORE when an
-  optional material texture exists only in retail COREs with an unsupported
-  allocation-list encoding. The texture remains explicitly unresolved in the
-  material preview, the parse failure is reported as an import warning, and
-  valid terrain, placements, entities, and later sections continue importing.
+- COREs that mix level objects and ordinary resources are framed correctly.
+  Their direct objects were skipped before, which looked like an unsupported
+  allocation-list encoding. Shared character, weapon, and default multiplayer
+  COREs now resolve, and all 1,268 physical COREs in the archive parse.
+- Textures on vehicles and other assets use the UV pair, scale, and flip of
+  their shader. This corrects mirrored textures, for example on the tyres of
+  the ISA buggy.
+- Normal maps that store only two channels, detail normal maps, and
+  second-layer textures are connected.
+- Textures with a mask or gloss in the alpha channel no longer appear too dark
+  or black. Their alpha is now channel-packed instead of straight.
+- State-based destructibility is read with its exact layout. The former
+  three-way guess rejected 64 resources with 342 parts, such as the armor
+  panels and launchers of `HGH_ATAC`.
+- Named entities that are not in the current CORE resolve to the lumps that
+  the game loads for that level. 1,129 of the 1,153 campaign placements that
+  were reported as ambiguous, mostly spotlights and weapon pickups, are now
+  resolved.
+- Resources without a model are no longer reported as missing from the PSARC.
+- Campaign maps no longer stop after the first CORE when a texture could not be
+  resolved.
+- Creating an armature inside a prop collection that is not part of the scene
+  no longer fails or crashes Blender.
 
 ### Performance
 
-- Complete-level entity props now use collection instances backed by one
-  shared object hierarchy per resolved entity resource. The cache spans CORE
+- Complete maps import much faster and with less memory. `mp_level_05` takes
+  about 20 seconds. The previous version did not finish it within 280 seconds
+  and had created 79 million vertices by then. The largest map, Tharsis
+  Refinery, takes about 4 minutes.
+- Meshes contain only the vertices that their triangles use, instead of the
+  complete vertex array that optimized chunks share.
+- Static placements that differ only in their lightmap rectangle share one
+  material. The rectangle is stored on the object. `mp_level_05` needs 735
+  materials instead of more than 12,000.
+- Equal shaders are analyzed once per import.
+- Armatures are edited in a temporary scene. Before, each one evaluated the
+  complete map several times.
+- Decoded pixels are released after an image is packed, which lowers the peak
+  memory of `mp_level_05` from 1.7 GB to 1.3 GB.
+- Complete-level entity props use collection instances backed by one shared
+  object hierarchy per resolved entity resource. The cache spans CORE
   sections, while every placement retains its own transform and source
   metadata.
-- Complete-level material caches now span CORE sections. Static placements
-  with the same base effect, resolved images, sampler state, and variable
-  values reuse one override material instead of copying the complete node
-  graph for every instance; per-object attribution remains available.
-- Repeated static-placement hierarchies now become collection instances when
+- Repeated static-placement hierarchies become collection instances when
   their mesh datablocks, wrapper transforms, LOD/switch visibility,
   fake-shadow state, and resolved override materials match. The first
   occurrence stays direct unless a second match appears, so unique environment
   pieces do not gain template-collection overhead.
-- Blender 5.2 level mesh creation now allocates vertices, loops, and polygons
-  in bulk and fills them from contiguous NumPy arrays. Corner colors and UVs
-  are gathered with NumPy before `foreach_set`; the Python `from_pydata` path
-  remains available when NumPy is unavailable.
-- A synthetic 50,000-triangle mesh with positions, normals, colors, and packed
-  UVs improved from **160.9 ms to 68.6 ms** best-of-three on Blender 5.2.2
-  (**2.35x faster**) with unchanged topology and attribute tests.
+- Mesh creation allocates vertices, loops, and polygons in bulk and fills them
+  from contiguous NumPy arrays. A synthetic 50,000-triangle mesh with
+  positions, normals, colors, and packed UVs improved from **160.9 ms to
+  68.6 ms** best-of-three on Blender 5.2.2.
+
+### Validation
+
+- All 18 retail maps import completely with materials and lights.
+- All 4,103 destructibility resources and 9,971 parts match the counts in the
+  allocation records.
+- Of the 752 blended effects in the archive, 444 opacity terms are exact and 57
+  are estimated.
+
+### Known limitations
+
+- Layered decals have a second technique with a normal map, which is not
+  imported.
+- Light-probe and reflection terms, projector textures, and animated texture
+  placement are not reproduced.
+
+### Credits
+
+- The meaning of the G-buffer outputs comes from the notes of the
+  [K2XPC](https://github.com/dodoflump/K2XPC) project and was confirmed with
+  retail shaders. No K2XPC code is included.
 
 ## 0.5.14 - 2026-11-14
 

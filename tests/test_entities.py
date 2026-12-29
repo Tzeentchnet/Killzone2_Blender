@@ -5,6 +5,7 @@ import unittest
 
 from io_scene_killzone2.kz2_assets.core import CORE_SIGNATURE, CoreFile
 from io_scene_killzone2.kz2_assets.decoder import CoreDecoder
+from io_scene_killzone2.kz2_assets.errors import FormatError
 from io_scene_killzone2.kz2_assets.model import (
     AttachmentMover,
     CreateEntityAction,
@@ -37,9 +38,27 @@ def local_reference(index: int | None) -> bytes:
     return b"\x00" + bytes((0 if index is None else index + 1,))
 
 
+def destructibility_header(initial_states: int) -> bytes:
+    """The fields of the ``DestructibilityResource`` base class."""
+
+    return (
+        struct.pack(">?2f", False, 300.0, 300.0)
+        + compact(initial_states)
+        + local_reference(None) * initial_states
+        + compact(0)  # factions
+        + struct.pack(">??f?i", False, False, 0.0, False, 0)
+        + struct.pack(">4f", 0.0, 0.0, 0.0, -1.0)
+        + compact(0)  # lock-position bones
+        + struct.pack(">?3fH", True, -1.0, -1.0, -1.0, 0)
+        + struct.pack(">7f", 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 3.0e38)
+        + struct.pack(">9?", *(True,) * 9)
+    )
+
+
 def synthetic_entity_core(
     *,
-    destructibility_layout: tuple[int, int] = (90, 86),
+    initial_states: int = 0,
+    light_names: tuple[int, ...] = (),
     damage_pass_ons: tuple[tuple[int, float], ...] = (),
     entity_type: bytes = b"EntityResource",
     child_indices: tuple[int, ...] = (),
@@ -74,9 +93,6 @@ def synthetic_entity_core(
         + struct.pack(">i", 10)
         + identity_matrix
         + local_reference(None)
-    )
-    part_prefix += bytes(
-        max(0, destructibility_layout[1] - len(part_prefix))
     )
     types = (
         entity_type,
@@ -124,11 +140,13 @@ def synthetic_entity_core(
         ),
         (
             resource_prefix(4)
-            + bytes(destructibility_layout[0])
+            + destructibility_header(initial_states)
             + compact(1)
             + part_prefix
             + local_reference(3)
-            + bytes(2)
+            + struct.pack(">?", bool(light_names))
+            + compact(len(light_names))
+            + b"".join(struct.pack(">H", index) for index in light_names)
             + bytes(11)
         ),
         b"unused-static-mesh-payload",
@@ -440,7 +458,6 @@ class EntityTests(unittest.TestCase):
             for reference in destructibility.part_states
         ))
         self.assertEqual(bytes(11), destructibility.trailing)
-        self.assertTrue(destructibility.part_states_complete)
         self.assertEqual((0,), destructibility.part_ids)
         self.assertEqual((True,), destructibility.part_enabled)
         self.assertEqual(("neck",), destructibility.part_bone_names)
@@ -482,28 +499,42 @@ class EntityTests(unittest.TestCase):
         self.assertEqual((0.0, 0.0, 0.0, 1.0), mover.post_local_matrix[3])
         self.assertEqual(b"mover-tail", mover.trailing)
 
-    def test_shifted_destructibility_layout(self) -> None:
+    def test_destructibility_arrays_shift_the_parts(self) -> None:
+        for arguments in (
+            {"initial_states": 1},
+            {"initial_states": 4},
+            {"light_names": (0, 1, 2)},
+        ):
+            with self.subTest(**arguments):
+                core = CoreFile.from_bytes(
+                    synthetic_entity_core(**arguments),
+                    source="shifted-entities.core",
+                )
+                destructibility = CoreDecoder(core).decode(4)
+                self.assertEqual(
+                    (3,),
+                    tuple(
+                        reference.local_index
+                        for reference in destructibility.part_states
+                    ),
+                )
+                self.assertEqual(("neck",), destructibility.part_bone_names)
+                self.assertEqual(bytes(11), destructibility.trailing)
+
+    def test_invalid_destructibility_header_is_an_error(self) -> None:
+        data = synthetic_entity_core()
+        header = destructibility_header(0)
+        self.assertEqual(1, data.count(header))
         core = CoreFile.from_bytes(
-            synthetic_entity_core(destructibility_layout=(91, 87)),
-            source="shifted-entities.core",
+            data.replace(header, b"\x07" + header[1:]),
+            source="invalid-entities.core",
         )
-
-        destructibility = CoreDecoder(core).decode(4)
-
-        self.assertIsInstance(destructibility, StateBasedDestructibility)
-        self.assertEqual(
-            (3,),
-            tuple(
-                reference.local_index
-                for reference in destructibility.part_states
-            ),
-        )
-        self.assertTrue(destructibility.part_states_complete)
+        with self.assertRaisesRegex(FormatError, "invulnerable flag"):
+            CoreDecoder(core).decode(4)
 
     def test_destructibility_part_with_damage_pass_on(self) -> None:
         core = CoreFile.from_bytes(
             synthetic_entity_core(
-                destructibility_layout=(91, 87),
                 damage_pass_ons=((0, 1.0),),
             ),
             source="damage-pass-entities.core",
@@ -516,7 +547,6 @@ class EntityTests(unittest.TestCase):
             reference.local_index
             for reference in destructibility.part_states
         ))
-        self.assertTrue(destructibility.part_states_complete)
 
     def test_metadata_catalog_retains_names_for_zero_id_objects(self) -> None:
         metadata = _parse_object_metadata(
@@ -559,6 +589,54 @@ class EntityTests(unittest.TestCase):
                 source_path=(
                     "LocalCachePS3/lumps/levels.single_player.the_new_sun."
                     "section_01.assets_optimized_room.core"
+                ),
+            ),
+        )
+
+    def test_named_resolution_follows_the_lumps_a_level_loads(self) -> None:
+        def lump(name: str, value: int):
+            return definition(
+                f"LocalCachePS3/lumps/{name}.core",
+                value,
+                bytes([value]) * 16,
+            )
+
+        level = "levels.single_player.salamun_district"
+        same_section = lump(f"{level}.section_depod.assets_optimized_b", 1)
+        level_shared = lump(f"{level}.section_shared.assets_assets", 2)
+        other_section = lump(f"{level}.section_bridge.assets_optimized_c", 3)
+        own_lump = lump("assets_description.weapons.hgh_smg_hgh_smg", 4)
+        single_player = lump("assets_description.defaultsp_default_assets", 5)
+        multiplayer = lump("assets_description.defaultmp_default_assets", 6)
+        other_level = lump("levels.single_player.visari_palace.section_a.b", 7)
+        order = (
+            same_section,
+            level_shared,
+            other_section,
+            own_lump,
+            single_player,
+        )
+        unrelated = (multiplayer, other_level)
+        source_path = f"LocalCachePS3/lumps/{level}.section_depod.a.core"
+        for index, expected in enumerate(order):
+            self.assertEqual(
+                (expected,),
+                _select_named_definitions(
+                    (*unrelated, *reversed(order[index:])),
+                    source_path=source_path,
+                ),
+            )
+        self.assertEqual(
+            unrelated,
+            _select_named_definitions(unrelated, source_path=source_path),
+        )
+        self.assertEqual(
+            (multiplayer,),
+            _select_named_definitions(
+                (single_player, multiplayer),
+                source_path=(
+                    "LocalCachePS3/lumps/levels.multi_player.mp_level_01."
+                    "mp_level_01.core"
                 ),
             ),
         )

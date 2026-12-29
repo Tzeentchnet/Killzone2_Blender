@@ -59,6 +59,90 @@ class TextureColorSpace(IntEnum):
     SRGB = 1
 
 
+class CullMode(IntEnum):
+    OFF = 0
+    CLOCKWISE = 1
+    COUNTER_CLOCKWISE = 2
+
+
+class BlendMode(IntEnum):
+    WRITE = 0
+    MULTIPLY = 1
+    MULTIPLY_2X = 2
+    ADD = 3
+    SUBTRACT = 4
+    ALPHA_BLEND = 5
+    ALPHA_MULTIPLY = 6
+    ALPHA_MULTIPLY_2X = 7
+    ALPHA_ADD = 8
+    ALPHA_SUBTRACT = 9
+    INVERSE_ALPHA_MULTIPLY = 10
+    PREMULTIPLIED_ALPHA_BLEND = 11
+    WRITE_MASK = 12
+    MASKED_WRITE = 13
+    MASKED_ADD = 14
+    MASKED_SUBTRACT = 15
+    LIGHTMAP_0 = 16
+    LIGHTMAP_1 = 17
+    LIGHTMAP_2 = 18
+    LIGHTMAP_3 = 19
+    GLOW = 20
+    LAYER_BUMP_0 = 21
+    LAYER_BUMP_1 = 22
+    LAYER_BUMP_2 = 23
+    PROJECTIVE_SHADOW = 24
+    PROJECTED_SHADOW = 25
+    STENCIL_SHADOW = 26
+
+
+class CompareFunction(IntEnum):
+    NEVER = 0
+    LESS = 1
+    EQUAL = 2
+    LESS_OR_EQUAL = 3
+    GREATER = 4
+    NOT_EQUAL = 5
+    GREATER_OR_EQUAL = 6
+    DISABLED = 7
+
+
+class TechniqueType(IntEnum):
+    """Pass in which the engine draws a technique."""
+
+    DIRECT_LIT = 0
+    DIRECT_UNLIT = 1
+    DEFERRED_START = 2
+    DEFERRED_LAYER_1 = 3
+    DEFERRED_LAYER_2 = 4
+    DEFERRED_LAYER_3 = 5
+    DEFERRED_LAYER_4 = 6
+    DEFERRED_LAYER_5 = 7
+    DEFERRED_LAYER_6 = 8
+    DEFERRED_LAYER_7 = 9
+    DEFERRED_LAYER_8 = 10
+    DEFERRED_LAYER_9 = 11
+    DEFERRED_LAYER_10 = 12
+    DEFERRED_LAYER_11 = 13
+    DEFERRED_LAYER_12 = 14
+    DEFERRED_LAYER_13 = 15
+    DEFERRED_LAYER_14 = 16
+    DEFERRED_END = 17
+    POST_DEFERRED = 18
+    HALF_RESOLUTION = 19
+    QUARTER_RESOLUTION = 20
+    FORWARD_MOTION_VECTORS = 21
+
+    @property
+    def writes_g_buffer(self) -> bool:
+        return self.DEFERRED_START <= self <= self.DEFERRED_END
+
+    @property
+    def stores_square_root(self) -> bool:
+        """The reduced-resolution passes store the square root of their colour."""
+
+        return self in (self.HALF_RESOLUTION, self.QUARTER_RESOLUTION)
+
+
 Vector: TypeAlias = tuple[float, ...]
 Matrix4: TypeAlias = tuple[
     tuple[float, float, float, float],
@@ -169,7 +253,6 @@ class StateBasedDestructibility:
     part_local_matrices: tuple[Matrix4, ...]
     part_fields: tuple[tuple[bytes, bytes], ...]
     trailing: bytes
-    part_states_complete: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,17 +298,17 @@ class Texture:
 
 @dataclass(frozen=True, slots=True)
 class RenderState:
-    unknown_flag: int
-    cull_mode: int
-    blend_mode: int
+    use_stencil: bool
+    cull_mode: CullMode
+    blend_mode: BlendMode
     write_depth: int
-    depth_test_func: int
-    alpha_test_func: int
+    depth_test_func: CompareFunction
+    alpha_test_func: CompareFunction
     alpha_test_value: int
     enable_depth_bias: int
     enable_depth_clamp: int
     color_mask: int
-    technique_type: int
+    technique_type: TechniqueType
     raw: bytes
 
 
@@ -334,12 +417,25 @@ class Primitive:
 
 
 @dataclass(frozen=True, slots=True)
+class MeshLighting:
+    """Shadow settings shared by static and skinned meshes."""
+
+    cast_shadows: bool = True
+    cast_dynamic_shadows: bool = True
+    occluder_only: bool = False
+    shadow_depth_bias: float = 0.0
+    adds_light_depth_bias: bool = False
+    shadow_cull_mode: int = 0
+    minimum_screen_size_for_shadows: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class StaticMesh:
     prefix: ResourcePrefix
     mesh_base_unknown: bytes
     primitives: tuple[CoreReference, ...]
     local_translate_scale: tuple[float, float, float, float]
-    static_mesh_tail: bytes
+    lighting: MeshLighting = field(default_factory=MeshLighting)
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,13 +525,13 @@ class SkinnedMesh:
     prefix: ResourcePrefix
     mesh_base_unknown: bytes
     skeleton: CoreReference
-    unknown: bytes
     bone_bindings: CoreReference
     skin_info: CoreReference
     primitives: tuple[CoreReference, ...]
     render_effects: tuple[CoreReference, ...]
     position_bounds_scale: tuple[float, float, float]
     position_bounds_offset: tuple[float, float, float]
+    lighting: MeshLighting = field(default_factory=MeshLighting)
 
 
 @dataclass(frozen=True, slots=True)

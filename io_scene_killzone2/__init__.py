@@ -4,18 +4,6 @@ import logging
 
 _CONSOLE_HANDLER_NAME = f"{__package__}.console"
 
-bl_info = {
-    "name": "Killzone 2 Asset Importer",
-    "author": "Killzone 2 Blender contributors",
-    "version": (0, 5, 14),
-    "blender": (5, 2, 0),
-    "location": "3D View > Sidebar > KZ2 Tools; File > Import",
-    "description": (
-        "Import Killzone 2 models, textured maps, rigs, and animations"
-    ),
-    "category": "Import-Export",
-}
-
 
 def _configure_console_logging() -> None:
     logger = logging.getLogger(__package__)

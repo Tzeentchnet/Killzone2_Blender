@@ -15,7 +15,7 @@ from io_scene_killzone2.kz2_assets.edge_animation import (
 from io_scene_killzone2.kz2_assets.errors import FormatError
 from io_scene_killzone2.kz2_assets.level import (
     EntityPlaceHolder,
-    GameScript,
+    CoreScript,
     StaticMeshInstance,
 )
 from io_scene_killzone2.kz2_assets.level_catalog import (
@@ -40,10 +40,12 @@ from io_scene_killzone2.kz2_assets.model import (
     SkinnedMesh,
     StateBasedDestructibility,
     StaticMesh,
+    TechniqueType,
     Texture,
     VertexArray,
 )
 from io_scene_killzone2.kz2_assets.psarc import Psarc
+from io_scene_killzone2.kz2_assets.shader_analysis import analyze_shader
 
 PSARC_PATH = os.environ.get("KZ2_PSARC")
 
@@ -393,6 +395,40 @@ class LocalArchiveTests(unittest.TestCase):
             all(isinstance(value, ShaderResource) for _, value in shaders)
         )
 
+    def test_character_shaders_are_measured(self) -> None:
+        path = (
+            "LocalCachePS3/lumps/"
+            "assets_description.characters.isa_dog_soldier_shared_"
+            "isa_dog_soldier_shared.core"
+        )
+        core = CoreFile.from_bytes(self.archive.read_entry(path), source=path)
+        decoder = CoreDecoder(core)
+        measured = 0
+        for record, effect in decoder.iter_type("RenderEffectResource"):
+            technique = effect.techniques[0]
+            if technique.render_state.technique_type != TechniqueType.DEFERRED_END:
+                continue
+            measured += 1
+            with self.subTest(effect=record.display_id):
+                analysis = analyze_shader(
+                    decoder.resolve(technique.shader).shader_object,
+                    tuple(item.sampler for item in technique.texture_bindings),
+                    {
+                        item.shader_input: tuple(item.value)
+                        for item in technique.variable_bindings
+                        if item.value
+                    },
+                    deferred=True,
+                    blended=False,
+                )
+                self.assertIsNotNone(analysis.base_color)
+                self.assertTrue(analysis.normals)
+                self.assertIsNotNone(analysis.specular_gloss)
+                for sampler in (*analysis.color_sources, analysis.normals[0].sampler):
+                    # Characters use the first UV pair, unlike most vehicles.
+                    self.assertFalse(analysis.coordinates_for(sampler).second_pair)
+        self.assertEqual(2, measured)
+
     def test_level_direct_framing_and_lod_placements(self) -> None:
         path = (
             "LocalCachePS3/lumps/levels.single_player.blood_meridian."
@@ -442,7 +478,7 @@ class LocalArchiveTests(unittest.TestCase):
         scripts = [
             obj.direct_value
             for obj in core.objects
-            if isinstance(obj.direct_value, GameScript)
+            if isinstance(obj.direct_value, CoreScript)
         ]
         self.assertEqual(0, core.trailing_bytes)
         self.assertEqual(1, len(scripts))
@@ -519,7 +555,6 @@ class LocalArchiveTests(unittest.TestCase):
         destructibility = CoreDecoder(core).decode(3501)
 
         self.assertIsInstance(destructibility, StateBasedDestructibility)
-        self.assertTrue(destructibility.part_states_complete)
         self.assertEqual(
             (7485,),
             tuple(

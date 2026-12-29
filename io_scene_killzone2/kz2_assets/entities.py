@@ -27,13 +27,6 @@ if TYPE_CHECKING:
     from .decoder import CoreDecoder
 
 
-DESTRUCTIBILITY_LAYOUTS = (
-    (90, 86),
-    (91, 87),
-    (103, 87),
-)
-DESTRUCTIBILITY_PART_ALLOCATION_SIZE = 144
-DESTRUCTIBILITY_PART_SUFFIX_SIZE = 2
 HUMANOID_BODY_VARIANT_SIZE = 28
 MAX_HUMANOID_BODY_VARIANTS = 64
 ACTION_HEADER_SIZE = 2
@@ -413,141 +406,95 @@ def parse_state_based_destructibility(
 ) -> StateBasedDestructibility:
     prefix = read_resource_prefix(decoder, reader)
     body_start = reader.position
-    expected_count = _allocated_destructibility_part_count(obj)
-    candidates = []
-    for layout_index, (header_size, part_prefix_size) in enumerate(
-        DESTRUCTIBILITY_LAYOUTS
-    ):
-        candidate = reader.clone()
-        try:
-            candidate.skip(header_size)
-            part_count = candidate.count(
-                "destructibility part-state count"
+    _skip_destructibility_header(decoder, reader)
+    header = reader.data[body_start : reader.position].tobytes()
+    part_states = []
+    part_ids = []
+    part_enabled = []
+    part_bone_names = []
+    part_local_matrices = []
+    part_fields = []
+    for _ in range(reader.count("destructibility part count")):
+        fields_start = reader.position
+        part_id, enabled, bone_name, local_matrix = (
+            _parse_destructibility_part_fields(decoder, reader)
+        )
+        state_start = reader.position
+        state = decoder.core.read_reference(reader)
+        if (
+            state.local_index is not None
+            and decoder.core.objects[state.local_index].type_name
+            != "DestructibilityPartStateResource"
+        ):
+            reader.fail(
+                "destructibility part does not start with a part state",
+                offset=state_start,
+                observed=decoder.core.objects[state.local_index].type_name,
             )
-            if (
-                expected_count is not None
-                and part_count != expected_count
-            ):
-                continue
-            part_states = []
-            part_ids = []
-            part_enabled = []
-            part_bone_names = []
-            part_local_matrices = []
-            part_fields = []
-            for _ in range(part_count):
-                fields_start = candidate.position
-                (
-                    part_id,
-                    enabled,
-                    bone_name,
-                    local_matrix,
-                ) = _parse_destructibility_part_fields(
-                    decoder,
-                    candidate,
-                )
-                parsed_size = candidate.position - fields_start
-                if parsed_size < part_prefix_size:
-                    padding = candidate.read(
-                        part_prefix_size - parsed_size
-                    )
-                    if any(padding):
-                        raise ValueError(
-                            "nonzero destructibility part padding"
-                        )
-                fields_before = candidate.data[
-                    fields_start : candidate.position
-                ].tobytes()
-                reference = decoder.core.read_reference(candidate)
-                fields_after = candidate.read(
-                    DESTRUCTIBILITY_PART_SUFFIX_SIZE
-                )
-                if (
-                    reference.local_index is not None
-                    and decoder.core.objects[
-                        reference.local_index
-                    ].type_name
-                    != "DestructibilityPartStateResource"
-                ):
-                    raise ValueError("not a destructibility part-state")
-                part_states.append(reference)
-                part_ids.append(part_id)
-                part_enabled.append(enabled)
-                part_bone_names.append(bone_name)
-                part_local_matrices.append(local_matrix)
-                part_fields.append((fields_before, fields_after))
-        except (Kz2AssetError, ValueError):
-            continue
-        candidates.append(
+        state_end = reader.position
+        _read_flag(reader, "destructibility light-slot flag")
+        for _ in range(reader.count("light shader-variable count")):
+            decoder.core.read_string_index(reader, "String")
+        part_states.append(state)
+        part_ids.append(part_id)
+        part_enabled.append(enabled)
+        part_bone_names.append(bone_name)
+        part_local_matrices.append(local_matrix)
+        part_fields.append(
             (
-                sum(not reference.is_null for reference in part_states),
-                part_count,
-                -layout_index,
-                header_size,
-                candidate,
-                tuple(part_states),
-                tuple(part_ids),
-                tuple(part_enabled),
-                tuple(part_bone_names),
-                tuple(part_local_matrices),
-                tuple(part_fields),
+                reader.data[fields_start:state_start].tobytes(),
+                reader.data[state_end : reader.position].tobytes(),
             )
         )
-    if not candidates:
-        return StateBasedDestructibility(
-            prefix=prefix,
-            header=b"",
-            part_states=(),
-            part_ids=(),
-            part_enabled=(),
-            part_bone_names=(),
-            part_local_matrices=(),
-            part_fields=(),
-            trailing=reader.read(reader.remaining),
-            part_states_complete=False,
-        )
-
-    (
-        _,
-        _,
-        _,
-        header_size,
-        parsed_reader,
-        selected_part_states,
-        selected_part_ids,
-        selected_part_enabled,
-        selected_part_bone_names,
-        selected_part_local_matrices,
-        selected_part_fields,
-    ) = max(candidates, key=lambda candidate: candidate[:3])
-    header = reader.data[
-        body_start : body_start + header_size
-    ].tobytes()
-    reader.seek(parsed_reader.position)
     return StateBasedDestructibility(
         prefix=prefix,
         header=header,
-        part_states=selected_part_states,
-        part_ids=selected_part_ids,
-        part_enabled=selected_part_enabled,
-        part_bone_names=selected_part_bone_names,
-        part_local_matrices=selected_part_local_matrices,
-        part_fields=selected_part_fields,
+        part_states=tuple(part_states),
+        part_ids=tuple(part_ids),
+        part_enabled=tuple(part_enabled),
+        part_bone_names=tuple(part_bone_names),
+        part_local_matrices=tuple(part_local_matrices),
+        part_fields=tuple(part_fields),
         trailing=reader.read(reader.remaining),
-        part_states_complete=True,
     )
 
 
-def _allocated_destructibility_part_count(
-    obj: CoreObject,
-) -> int | None:
-    counts = [
-        record.fields[0] // DESTRUCTIBILITY_PART_ALLOCATION_SIZE
-        for record in obj.allocation_lists[0]
-        if record.fields[0] > 0
-        and record.fields[0] % DESTRUCTIBILITY_PART_ALLOCATION_SIZE == 0
-    ]
-    return max(counts) if counts else None
+def _skip_destructibility_header(
+    decoder: CoreDecoder,
+    reader: BinaryReader,
+) -> None:
+    """Walk the fields of the ``DestructibilityResource`` base class."""
+
+    core = decoder.core
+    _read_flag(reader, "invulnerable flag")
+    reader.skip(8)  # maximum and initial health
+    for _ in range(reader.count("initial destructibility-state count")):
+        core.read_reference(reader)
+    for _ in range(reader.count("invulnerable-to-faction count")):
+        core.read_reference(reader)
+    _read_flag(reader, "only-damaged-by-player flag")
+    _read_flag(reader, "remove-when-dead flag")
+    reader.skip(4)  # removal delay
+    _read_flag(reader, "kill-children flag")
+    # Child damage type, life time, damage tick time, damage per tick and the
+    # health at which the entity destroys itself.
+    reader.skip(20)
+    for _ in range(reader.count("lock-position bone count")):
+        core.read_string_index(reader, "String")
+    _read_flag(reader, "old-explosion flag")
+    reader.skip(12)  # fall-damage, explosion and light range
+    core.read_string_index(reader, "String")  # target signal
+    reader.skip(28)  # received and applied damage and impulse limits
+    for _ in range(9):
+        _read_flag(reader, "accepted damage-type flag")
+
+
+def _read_flag(reader: BinaryReader, label: str) -> bool:
+    offset = reader.position
+    value = reader.u8()
+    if value > 1:
+        reader.fail(f"invalid {label}", offset=offset, expected="0 or 1", observed=value)
+    return bool(value)
 
 
 def _read_matrix4(reader: BinaryReader) -> Matrix4:
@@ -564,12 +511,7 @@ def _parse_destructibility_part_fields(
     reader: BinaryReader,
 ) -> tuple[int, bool, str, Matrix4]:
     part_id = reader.i32()
-    enabled = reader.u8()
-    if enabled not in (0, 1):
-        reader.fail(
-            "invalid destructibility enabled flag",
-            observed=enabled,
-        )
+    enabled = _read_flag(reader, "destructibility enabled flag")
     reader.f32()
     reader.f32()
     damage_pass_count = reader.count("damage-pass-on count")
@@ -586,7 +528,7 @@ def _parse_destructibility_part_fields(
         for value in row
     ):
         reader.fail("non-finite destructibility part matrix")
-    return part_id, bool(enabled), bone_name, local_matrix
+    return part_id, enabled, bone_name, local_matrix
 
 
 def _humanoid_body_variant_references(

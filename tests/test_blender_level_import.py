@@ -200,187 +200,114 @@ class BlenderLevelImportTests(unittest.TestCase):
 
         self.assertEqual(217, result.level_instances)
         self.assertEqual(50, result.entity_instances)
+        self.assertEqual(221, result.lights)
         self.assertGreater(result.meshes, 0)
         self.assertGreater(result.materials, 0)
         self.assertGreater(result.images, 0)
+
         ship_materials = {
-            "KZ2_b84dd80684c0_T00": (
-                "isa_cruiser_masked_deferred",
-                "DiffuseUV",
-                "ea36ad5ebc9c883dc442af553dc533cf",
-            ),
+            "KZ2_b84dd80684c0_T00": ("inSampler0, inSampler1", ""),
             "KZ2_f4420075d2bb_T00": (
-                "isa_cruiser_layered_deferred",
-                "DiffuseUV",
-                "08c0617c2127c68dd66f08122aa60578",
+                "inSampler0, inSampler1, inSampler2",
+                "inSampler5, inSampler6",
             ),
             "KZ2_deb08015ce36_T00": (
-                "isa_cruiser_layered_deferred",
-                "DiffuseUV",
-                "9b7294a2ef4914c199d3591d63d50bc0",
+                "inSampler1, inSampler0, inSampler2",
+                "inSampler5, inSampler6",
             ),
             "KZ2_b932de375550_T00": (
-                "isa_cruiser_layered_deferred",
-                "DiffuseUV",
-                "ea36ad5ebc9c883dc442af553dc533cf",
+                "inSampler0, inSampler1, inSampler2",
+                "inSampler5, inSampler6",
             ),
         }
-        for material_name, (
-            profile_id,
-            uv_map,
-            texture_id,
-        ) in ship_materials.items():
+        for material_name, (colors, normals) in ship_materials.items():
             with self.subTest(material=material_name):
-                material = bpy.data.materials.get(material_name)
-                self.assertIsNotNone(material)
-                self.assertEqual(profile_id, material["kz2_profile_id"])
-                self.assertEqual("proven", material["kz2_profile_status"])
+                material = bpy.data.materials[material_name]
+                self.assertEqual("measured", material["kz2_preview_status"])
+                self.assertEqual(colors, material["kz2_color_samplers"])
                 self.assertEqual(
-                    "inSampler1",
-                    material["kz2_preview_base_color"],
+                    normals,
+                    material.get("kz2_normal_samplers", ""),
                 )
+                nodes = material.node_tree.nodes
+                surface = nodes["KZ2_Surface"]
+                for name in ("Base Color", "Roughness", "Specular IOR Level"):
+                    self.assertTrue(surface.inputs[name].is_linked, name)
                 self.assertEqual(
-                    "shader_profile",
-                    material["kz2_preview_base_color_source"],
+                    bool(normals),
+                    surface.inputs["Normal"].is_linked,
                 )
-                self.assertEqual(uv_map, material["kz2_preview_uv_map"])
-                self.assertTrue(material["kz2_preview_diffuse_v_flip"])
-                principled = next(
-                    node
-                    for node in material.node_tree.nodes
-                    if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                )
-                base_color = principled.inputs["Base Color"]
-                self.assertTrue(base_color.is_linked)
-                texture_node = base_color.links[0].from_node
-                self.assertEqual("inSampler1", texture_node["kz2_sampler"])
-                self.assertEqual(
-                    texture_id,
-                    texture_node.image["kz2_object_id"],
-                )
-                self.assertEqual(
-                    texture_node,
-                    material.node_tree.nodes.active,
-                )
-                mapping = texture_node.inputs["Vector"].links[0].from_node
-                self.assertEqual("KZ2_DiffuseUVTransform", mapping.name)
-                uv_node = mapping.inputs["Vector"].links[0].from_node
-                self.assertEqual(
-                    uv_map,
-                    uv_node.uv_map,
-                )
-                if profile_id == "isa_cruiser_layered_deferred":
-                    self.assertEqual(
-                        "inSampler5",
-                        material["kz2_profile_normal_sampler"],
+                # The dirt mask uses the first UV pair, the panels the second.
+                for sampler, uv_map in (
+                    ("inSampler0", "UV0"),
+                    ("inSampler1", "DiffuseUV"),
+                ):
+                    texture = next(
+                        node for node in nodes if node.get("kz2_sampler") == sampler
                     )
                     self.assertEqual(
-                        "inSampler6",
-                        material["kz2_profile_detail_normal_sampler"],
-                    )
-                    self.assertEqual(
-                        "inSampler3",
-                        material["kz2_profile_material_sampler"],
-                    )
-                    self.assertEqual(
-                        "inSampler4",
-                        material["kz2_profile_reflection_sampler"],
-                    )
-                    self.assertEqual(
-                        "KZ2_NormalMap",
-                        principled.inputs["Normal"]
-                        .links[0]
-                        .from_node.name,
-                    )
-                    self.assertFalse(
-                        principled.inputs["Roughness"].is_linked
-                    )
-                    self.assertFalse(
-                        principled.inputs[
-                            "Specular IOR Level"
-                        ].is_linked
-                    )
-                    detail_node = next(
-                        node
-                        for node in material.node_tree.nodes
-                        if node.get("kz2_sampler") == "inSampler6"
-                    )
-                    self.assertFalse(
-                        any(
-                            output.is_linked
-                            for output in detail_node.outputs
-                        )
+                        uv_map,
+                        texture.inputs["Vector"].links[0].from_node.uv_map,
                     )
 
+        # The sky is unlit: colour is emitted and opacity is blended.
         sky_materials = {
             "StaticMeshResource_12_P00": (
-                "new_sun_billboard_alpha",
                 "KZ2_00_inSampler0",
                 "KZ2_00_inSampler0",
                 False,
             ),
             "StaticMeshResource_17_P00": (
-                "new_sun_vertex_alpha",
                 "KZ2_00_inSampler0",
-                "KZ2_NewSunVertexAlpha",
+                "KZ2_Opacity_Multiply",
                 True,
             ),
             "StaticMeshResource_25_P00": (
-                "new_sun_vertex_alpha",
                 "KZ2_00_inSampler0",
-                "KZ2_NewSunVertexAlpha",
+                "KZ2_Opacity_Multiply",
                 True,
             ),
             "StaticMeshResource_37_P01": (
-                "new_sun_layered_sky",
                 "KZ2_NewSunSkyFinalColor",
                 "KZ2_NewSunSkyAlpha",
                 True,
             ),
             "StaticMeshResource_47_P00": (
-                "new_sun_vertex_masked",
-                "KZ2_NewSunVertexColorModulate",
-                "KZ2_NewSunInverseAlpha",
+                "KZ2_Emission_Multiply",
+                "KZ2_InverseOpacity",
                 True,
             ),
         }
         for mesh_name, (
-            profile_id,
             color_node,
             alpha_node,
             has_vertex_color,
         ) in sky_materials.items():
             with self.subTest(mesh=mesh_name):
-                mesh = bpy.data.meshes.get(mesh_name)
-                self.assertIsNotNone(mesh)
+                mesh = bpy.data.meshes[mesh_name]
                 self.assertEqual(
                     has_vertex_color,
                     mesh.color_attributes.get("KZ2Color") is not None,
                 )
                 self.assertEqual(1, len(mesh.materials))
                 material = mesh.materials[0]
-                self.assertEqual(profile_id, material["kz2_profile_id"])
-                self.assertEqual("proven", material["kz2_profile_status"])
+                self.assertTrue(material["kz2_unlit"])
                 self.assertEqual("BLENDED", material.surface_render_method)
-                principled = next(
-                    node
-                    for node in material.node_tree.nodes
-                    if node.bl_idname == "ShaderNodeBsdfPrincipled"
-                )
+                surface = material.node_tree.nodes["KZ2_Surface"]
                 self.assertEqual(
                     color_node,
-                    principled.inputs["Base Color"]
-                    .links[0]
-                    .from_node.name,
+                    surface.inputs["Emission Color"].links[0].from_node.name,
                 )
                 self.assertEqual(
                     alpha_node,
-                    principled.inputs["Alpha"].links[0].from_node.name,
+                    surface.inputs["Alpha"].links[0].from_node.name,
                 )
 
-        layered = bpy.data.meshes[
-            "StaticMeshResource_37_P01"
-        ].materials[0]
+        layered = bpy.data.meshes["StaticMeshResource_37_P01"].materials[0]
+        self.assertEqual(
+            "new_sun_layered_sky",
+            layered["kz2_preview_composition"],
+        )
         self.assertEqual(
             {f"inSampler{index}" for index in range(8)},
             {
@@ -490,6 +417,23 @@ class BlenderLevelImportTests(unittest.TestCase):
         self.assertEqual(295, result.level_instances)
         self.assertEqual(0, result.entity_instances)
         self.assertGreater(result.meshes, 0)
+
+        self.assertEqual(67, result.lights)
+        lights = [obj for obj in bpy.data.objects if obj.type == "LIGHT"]
+        self.assertEqual(
+            {"SPOT": 60, "POINT": 6, "SUN": 1},
+            {
+                kind: sum(obj.data.type == kind for obj in lights)
+                for kind in ("SPOT", "POINT", "SUN")
+            },
+        )
+        # The sky dome surrounds the map and must not block the sun.
+        shadow_free = [
+            obj
+            for obj in bpy.data.objects
+            if obj.type == "MESH" and not obj.visible_shadow
+        ]
+        self.assertTrue(shadow_free)
 
 
 if __name__ == "__main__":
